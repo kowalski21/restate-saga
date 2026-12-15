@@ -1,3 +1,5 @@
+import { defineQuoteService } from "../../examples/10-coroutine.js";
+import { testServer } from "./server.js";
 /**
  * Integration tests for saga workflow functionality.
  *
@@ -6,11 +8,14 @@
  * - The Restate SDK clients package infers IngressClient<unknown> for these extended types
  * - This is a known limitation when testing with the SDK's type system
  */
+import { TerminalError } from "@restatedev/restate-sdk";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { RestateTestEnvironment } from "@restatedev/restate-sdk-testcontainers";
 import * as clients from "@restatedev/restate-sdk-clients";
 import {
   createSagaWorkflow,
+  createSagaContextStep,
+  createSagaStepStrict,
   createSagaStep,
   StepResponse,
   registerTerminalErrors,
@@ -102,6 +107,60 @@ const validationWorkflow = createSagaWorkflow(
 );
 type ValidationWorkflowService = InferServiceType<typeof validationWorkflow>;
 
+const attempts: string[] = [];
+const durableStep = createSagaStepStrict({
+  name: "Reserve",
+  options: { retry: { maxRetryAttempts: 2, initialRetryInterval: 10 } },
+  run: async ({ input }: { input: string }) => {
+    attempts.push(input);
+    if (input === "first" && attempts.length === 1) throw new Error("temporary");
+    return new StepResponse(input, input);
+  },
+  compensate: async (id) => {
+    attempts.push("undo:" + id);
+  },
+});
+
+const pause = createSagaContextStep({
+  name: "Pause",
+  run: async ({
+    ctx,
+    input,
+  }: {
+    ctx: import("@restatedev/restate-sdk").Context;
+    input: number;
+  }) => {
+    await ctx.run("ready", async () => {
+      attempts.push("ready");
+    });
+    await ctx.sleep(Math.abs(input));
+    return new StepResponse(null, input);
+  },
+  compensate: async (delay, { ctx }) => {
+    await ctx.run("rolling back", async () => {
+      attempts.push("rolling back");
+    });
+    await ctx.sleep(delay < 0 ? 60000 : 50);
+    await ctx.run("record rollback", async () => {
+      attempts.push("rollback resumed");
+    });
+  },
+});
+
+const replayWorkflow = createSagaWorkflow(
+  "Replay",
+  async (saga, delay: number) => {
+    for (const id of ["first", "second", "third"]) await durableStep(saga, id);
+    await pause(saga, delay);
+    throw new RangeError("mapped handler failure");
+  },
+  {
+    compensationPolicy: { onFailure: "continue" },
+    asTerminalError: (error) =>
+      error instanceof RangeError ? new TerminalError(error.message) : undefined,
+  }
+);
+
 describe("Saga Workflow Integration", () => {
   let restateTestEnvironment: RestateTestEnvironment;
   let restateIngress: clients.Ingress;
@@ -111,12 +170,68 @@ describe("Saga Workflow Integration", () => {
     registerTerminalErrors([ValidationError]);
 
     restateTestEnvironment = await RestateTestEnvironment.start({
-      services: [successWorkflow, failureWorkflow, validationWorkflow],
+      ...testServer,
+      services: [
+        defineQuoteService({ price: async () => 20, discount: async () => 3 }),
+        replayWorkflow,
+        successWorkflow,
+        failureWorkflow,
+        validationWorkflow,
+      ],
     });
     restateIngress = clients.connect({
       url: restateTestEnvironment.baseUrl(),
     });
   }, 30000);
+
+  it("executes a coroutine as a context step", async () => {
+    const result = await fetch(restateTestEnvironment.baseUrl() + "/QuoteService/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify("sku"),
+    });
+    expect(await result.json()).toBe(17);
+  });
+
+  it.each(["cancel", "cancel rollback", "mapped failure"])(
+    "replays three reservations and rollback on %s",
+    async (mode) => {
+      attempts.length = 0;
+      const response = await fetch(restateTestEnvironment.baseUrl() + "/Replay/run/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(mode === "cancel" ? 60000 : mode === "cancel rollback" ? -50 : 50),
+      });
+      expect(response.ok).toBe(true);
+      const { invocationId } = await response.json();
+      if (mode !== "mapped failure") {
+        await expect
+          .poll(() => attempts.includes(mode === "cancel" ? "ready" : "rolling back"), {
+            timeout: 10000,
+          })
+          .toBe(true);
+        const cancel = await fetch(
+          restateTestEnvironment.adminAPIBaseUrl() + "/invocations/" + invocationId + "/cancel",
+          { method: "PATCH" }
+        );
+        expect(cancel.ok).toBe(true);
+      }
+      await expect
+        .poll(() => [...attempts], { timeout: 10000 })
+        .toEqual([
+          "first",
+          "first",
+          "second",
+          "third",
+          "ready",
+          "rolling back",
+          ...(mode === "cancel rollback" ? [] : ["rollback resumed"]),
+          "undo:third",
+          "undo:second",
+          "undo:first",
+        ]);
+    }
+  );
 
   afterAll(async () => {
     clearTerminalErrors();
@@ -142,9 +257,9 @@ describe("Saga Workflow Integration", () => {
         name: "FailureWorkflow",
       });
 
-      await expect(
-        client.run({ value: 7, shouldFail: true })
-      ).rejects.toThrow("Intentional failure");
+      await expect(client.run({ value: 7, shouldFail: true })).rejects.toThrow(
+        "Intentional failure"
+      );
 
       // Wait a bit for compensations to complete
       await new Promise((r) => setTimeout(r, 500));
@@ -177,9 +292,9 @@ describe("Saga Workflow Integration", () => {
         name: "ValidationWorkflow",
       });
 
-      await expect(
-        client.run({ email: "invalid-email", value: 5 })
-      ).rejects.toThrow("Invalid email format");
+      await expect(client.run({ email: "invalid-email", value: 5 })).rejects.toThrow(
+        "Invalid email format"
+      );
 
       await new Promise((r) => setTimeout(r, 500));
 

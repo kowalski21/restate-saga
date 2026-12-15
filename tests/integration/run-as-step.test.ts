@@ -1,3 +1,4 @@
+import { testServer } from "./server.js";
 /**
  * Integration tests for runAsStep functionality.
  *
@@ -145,6 +146,7 @@ describe("runAsStep Integration", () => {
 
   beforeAll(async () => {
     restateTestEnvironment = await RestateTestEnvironment.start({
+      ...testServer,
       services: [paymentWorkflow, orderWorkflow],
     });
     restateIngress = clients.connect({

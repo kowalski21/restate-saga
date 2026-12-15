@@ -108,7 +108,7 @@ describe("defineContainerWorkflow", () => {
     const workflow = factory(container);
 
     // Restate SDK exposes service property, not handlers directly
-    expect(workflow.service).toBeDefined();
+    expect(workflow).toHaveProperty("service");
   });
 
   it("different containers produce independent workflows", () => {
@@ -215,7 +215,7 @@ describe("defineContainerRestateWorkflow", () => {
     const workflow = factory(container);
 
     // Restate SDK Workflow type exposes workflow property (not service)
-    expect(workflow.workflow).toBeDefined();
+    expect(workflow).toHaveProperty("workflow");
   });
 
   it("supports additional handlers", () => {
@@ -225,7 +225,7 @@ describe("defineContainerRestateWorkflow", () => {
         return { orderId: `order_${input.userId}` };
       },
       {
-        getStatus: async (ctx) => "pending",
+        getStatus: async () => "pending",
       }
     );
 
@@ -239,7 +239,7 @@ describe("defineContainerRestateWorkflow", () => {
     const workflow = factory(container);
 
     // Restate SDK Workflow type exposes workflow property (not service)
-    expect(workflow.workflow).toBeDefined();
+    expect(workflow).toHaveProperty("workflow");
     expect(workflow.name).toBe("WorkflowWithHandlers");
   });
 });

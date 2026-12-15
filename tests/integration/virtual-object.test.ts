@@ -1,3 +1,4 @@
+import { testServer } from "./server.js";
 /**
  * Integration tests for Saga Virtual Object functionality.
  *
@@ -12,7 +13,7 @@ import * as clients from "@restatedev/restate-sdk-clients";
 import * as restate from "@restatedev/restate-sdk";
 import {
   createSagaVirtualObject,
-  createSagaStep,
+  createSagaContextStep,
   StepResponse,
 } from "../../src/index.js";
 
@@ -20,48 +21,52 @@ import {
 const operationLog: string[] = [];
 
 // Steps for the virtual object - using type guards for compensation
-const creditStep = createSagaStep<
-  { ctx: restate.ObjectContext; amount: number },
+const creditStep = createSagaContextStep<
+  { amount: number },
   { newBalance: number },
-  { amount: number; previousBalance: number }
+  { amount: number; previousBalance: number },
+  restate.ObjectContext
 >({
   name: "Credit",
-  run: async ({ input }) => {
-    const balance = (await input.ctx.get<number>("balance")) || 0;
+  run: async ({ ctx, input }) => {
+    const balance = (await ctx.get<number>("balance")) || 0;
     const newBalance = balance + input.amount;
-    input.ctx.set("balance", newBalance);
+    ctx.set("balance", newBalance);
     operationLog.push(`credit:${input.amount}`);
     return new StepResponse(
       { newBalance },
       { amount: input.amount, previousBalance: balance }
     );
   },
-  compensate: async (data) => {
+  compensate: async (data, { ctx }) => {
+    if ("previousBalance" in data && typeof data.previousBalance === "number") ctx.set("balance", data.previousBalance);
     if ("amount" in data) {
       operationLog.push(`compensate:credit:${data.amount}`);
     }
   },
 });
 
-const debitStep = createSagaStep<
-  { ctx: restate.ObjectContext; amount: number },
+const debitStep = createSagaContextStep<
+  { amount: number },
   { newBalance: number },
-  { amount: number }
+  { amount: number; previousBalance: number },
+  restate.ObjectContext
 >({
   name: "Debit",
-  run: async ({ input }) => {
-    const balance = (await input.ctx.get<number>("balance")) || 0;
+  run: async ({ ctx, input }) => {
+    const balance = (await ctx.get<number>("balance")) || 0;
     if (balance < input.amount) {
       return StepResponse.permanentFailure("Insufficient balance", {
-        amount: input.amount,
+        amount: input.amount, previousBalance: balance,
       });
     }
     const newBalance = balance - input.amount;
-    input.ctx.set("balance", newBalance);
+    ctx.set("balance", newBalance);
     operationLog.push(`debit:${input.amount}`);
-    return new StepResponse({ newBalance }, { amount: input.amount });
+    return new StepResponse({ newBalance }, { amount: input.amount, previousBalance: balance });
   },
-  compensate: async (data) => {
+  compensate: async (data, { ctx }) => {
+    if ("previousBalance" in data && typeof data.previousBalance === "number") ctx.set("balance", data.previousBalance);
     if ("amount" in data) {
       operationLog.push(`compensate:debit:${data.amount}`);
     }
@@ -83,12 +88,12 @@ const accountObject = createSagaVirtualObject(
     },
 
     deposit: async (saga, ctx, input: { amount: number }) => {
-      const result = await creditStep(saga, { ctx, amount: input.amount });
+      const result = await creditStep(saga, { amount: input.amount });
       return { success: true as const, newBalance: result.newBalance };
     },
 
     withdraw: async (saga, ctx, input: { amount: number }) => {
-      const result = await debitStep(saga, { ctx, amount: input.amount });
+      const result = await debitStep(saga, { amount: input.amount });
       return { success: true as const, newBalance: result.newBalance };
     },
 
@@ -98,8 +103,9 @@ const accountObject = createSagaVirtualObject(
       input: { toAccountId: string; amount: number }
     ) => {
       // Debit from this account
-      const debit = await debitStep(saga, { ctx, amount: input.amount });
+      const debit = await debitStep(saga, { amount: input.amount });
 
+      if (input.toAccountId === "missing") throw new restate.TerminalError("Unknown account");
       // Credit to destination account (simulated - would be a service call in real code)
       // For testing, we'll just verify the debit worked
       operationLog.push(`transfer:${input.amount}:to:${input.toAccountId}`);
@@ -107,7 +113,7 @@ const accountObject = createSagaVirtualObject(
       return {
         success: true as const,
         newBalance: debit.newBalance,
-        transferId: `txn_${Date.now()}`,
+        transferId: `txn_${ctx.rand.uuidv4()}`,
       };
     },
   },
@@ -145,6 +151,7 @@ describe("Saga Virtual Object Integration", () => {
 
   beforeAll(async () => {
     restateTestEnvironment = await RestateTestEnvironment.start({
+      ...testServer,
       services: [accountObject],
     });
     restateIngress = clients.connect({
@@ -154,6 +161,13 @@ describe("Saga Virtual Object Integration", () => {
 
   afterAll(async () => {
     await restateTestEnvironment?.stop();
+  });
+
+  it("restores durable state after a failed transfer", async () => {
+    const account = getAccountClient(restateIngress, "failed-transfer");
+    await account.initialize({ initialBalance: 75 });
+    await expect(account.transfer({ amount: 20, toAccountId: "missing" })).rejects.toThrow("Unknown account");
+    expect(await account.getBalance()).toEqual({ balance: 75 });
   });
 
   describe("Initialization", () => {

@@ -1,26 +1,10 @@
+import { executeSaga, nativeOptions } from "./execution.js";
 import * as restate from "@restatedev/restate-sdk";
 import type {
   SagaObjectContext,
   SagaObjectHandler,
   SagaVirtualObjectOptions,
-  WorkflowRetryPolicy,
 } from "./types.js";
-
-/**
- * Convert WorkflowRetryPolicy to Restate service options format.
- * @internal
- */
-function toServiceRetryPolicy(policy?: WorkflowRetryPolicy): object | undefined {
-  if (!policy) return undefined;
-
-  return {
-    maxAttempts: policy.maxAttempts,
-    onMaxAttempts: policy.onMaxAttempts,
-    initialInterval: policy.initialInterval,
-    exponentiationFactor: policy.exponentiationFactor,
-    maxInterval: policy.maxInterval,
-  };
-}
 
 /**
  * Creates a Restate Virtual Object with saga pattern support.
@@ -93,17 +77,7 @@ export function createSagaVirtualObject<
   options?: SagaVirtualObjectOptions
 ) {
   // Build object options
-  const objectOptions = options
-    ? {
-        retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-        idempotencyRetention: options.idempotencyRetention,
-        journalRetention: options.journalRetention,
-        inactivityTimeout: options.inactivityTimeout,
-        abortTimeout: options.abortTimeout,
-        ingressPrivate: options.ingressPrivate,
-        asTerminalError: options.asTerminalError,
-      }
-    : undefined;
+  const objectOptions = nativeOptions(options);
 
   // Wrap each saga handler with compensation logic
   const wrappedHandlers: Record<
@@ -118,16 +92,7 @@ export function createSagaVirtualObject<
         compensations: [],
       };
 
-      try {
-        return await handler(saga, ctx, input);
-      } catch (e) {
-        if (e instanceof restate.TerminalError) {
-          for (const compensate of saga.compensations.reverse()) {
-            await compensate();
-          }
-        }
-        throw e;
-      }
+      return executeSaga(saga, options, () => handler(saga, ctx, input));
     };
   }
 

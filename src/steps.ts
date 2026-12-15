@@ -1,39 +1,6 @@
-import * as restate from "@restatedev/restate-sdk";
-import type { SagaContext, SagaStepOptions, StepRetryPolicy, RestateRunOptions } from "./types.js";
-import { resolveTerminalError } from "./error-registry.js";
-
-/**
- * Convert StepRetryPolicy to Restate RunOptions format.
- * @internal
- */
-function toRunOptions(policy?: StepRetryPolicy): RestateRunOptions | undefined {
-  if (!policy) return undefined;
-
-  return {
-    maxRetryAttempts: policy.maxRetryAttempts,
-    maxRetryDuration: policy.maxRetryDuration,
-    initialRetryInterval: policy.initialRetryInterval,
-    retryIntervalFactor: policy.retryIntervalFactor,
-    maxRetryInterval: policy.maxRetryInterval,
-  };
-}
-
-/**
- * Helper to call ctx.run with optional run options.
- * This avoids TypeScript issues with passing undefined as the third parameter.
- * @internal
- */
-async function runWithOptions<T>(
-  ctx: restate.Context,
-  name: string,
-  fn: () => Promise<T>,
-  options?: RestateRunOptions
-): Promise<T> {
-  if (options) {
-    return ctx.run(name, fn, options);
-  }
-  return ctx.run(name, fn);
-}
+import type * as restate from "@restatedev/restate-sdk";
+import type { SagaContext, SagaStepOptions } from "./types.js";
+import { defineStep } from "./execution.js";
 
 /**
  * Response object for saga steps.
@@ -173,72 +140,19 @@ export function createSagaStep<Input, Output, CompensationData = Input>(opts: {
   name: string;
   options?: SagaStepOptions;
   run: (args: {
+    /** Metadata only. For durable operations use createSagaContextStep. */
     ctx: restate.Context;
     input: Input;
   }) => Promise<StepResponse<Output, CompensationData>>;
   /** Optional compensation function. If not provided, no rollback action is registered. */
   compensate?: (data: CompensationData | Input, context: { failed: boolean }) => Promise<void>;
 }) {
-  // Pre-compute run options for performance
-  const runOptions = toRunOptions(opts.options?.retry);
-  const compensationRunOptions = toRunOptions(
-    opts.options?.compensationRetry ?? opts.options?.retry
-  );
-  const errorMapper = opts.options?.asTerminalError;
-
-  return async (saga: SagaContext, input: Input) => {
-    const { ctx, compensations } = saga;
-
-    // Track step state
-    let stepFailed = true;
-    let compensationData: CompensationData | undefined;
-
-    // 1️⃣ Register compensation FIRST (runs even if step fails) - only if compensate is provided
-    if (opts.compensate) {
-      const compensateFn = opts.compensate; // Capture for closure
-      compensations.push(async () => {
-        const data = compensationData !== undefined ? compensationData : input;
-        await runWithOptions(
-          ctx,
-          `compensate:${opts.name}`,
-          () => compensateFn(data as CompensationData | Input, { failed: stepFailed }),
-          compensationRunOptions
-        );
-      });
-    }
-
-    // 2️⃣ Execute forward action with retry options and error mapping
-    const response = await runWithOptions(
-      ctx,
-      opts.name,
-      async () => {
-        try {
-          return await opts.run({ ctx, input });
-        } catch (err) {
-          // Map custom errors to TerminalError (step-level first, then global)
-          const terminalError = resolveTerminalError(err, errorMapper);
-          if (terminalError) {
-            throw terminalError;
-          }
-          throw err;
-        }
-      },
-      runOptions
-    );
-
-    // 3️⃣ Capture compensation data (available for both success and permanentFailure)
-    compensationData = response.compensationData;
-
-    // 4️⃣ Check if step returned permanentFailure
-    if (response.failed) {
-      throw new restate.TerminalError(response.errorMessage || "Step failed permanently");
-    }
-
-    // 5️⃣ Mark as succeeded
-    stepFailed = false;
-
-    return response.output;
-  };
+  const undo = opts.compensate;
+  return defineStep<SagaContext, Input, Output, CompensationData>({
+    ...opts,
+    run: ({ ctx }, input) => opts.run({ ctx, input }),
+    compensate: undo && ((_, data, status) => undo(data, status)),
+  }, "external");
 }
 
 /**
@@ -285,59 +199,32 @@ export function createSagaStepStrict<Input, Output, CompensationData>(opts: {
   name: string;
   options?: SagaStepOptions;
   run: (args: {
+    /** Metadata only. For durable operations use createSagaContextStep. */
     ctx: restate.Context;
     input: Input;
   }) => Promise<StepResponse<Output, CompensationData>>;
   /** Optional compensation function. If not provided, no rollback action is registered. */
   compensate?: (data: CompensationData) => Promise<void>;
 }) {
-  // Pre-compute run options for performance
-  const runOptions = toRunOptions(opts.options?.retry);
-  const compensationRunOptions = toRunOptions(
-    opts.options?.compensationRetry ?? opts.options?.retry
-  );
-  const errorMapper = opts.options?.asTerminalError;
+  const undo = opts.compensate;
+  return defineStep<SagaContext, Input, Output, CompensationData>({
+    ...opts,
+    run: ({ ctx }, input) => opts.run({ ctx, input }),
+    compensate: undo && ((_, data) => undo(data as CompensationData)),
+  }, "strict");
+}
 
-  return async (saga: SagaContext, input: Input) => {
-    const { ctx, compensations } = saga;
-
-    // 1️⃣ Execute forward action FIRST with retry options and error mapping
-    const response = await runWithOptions(
-      ctx,
-      opts.name,
-      async () => {
-        try {
-          return await opts.run({ ctx, input });
-        } catch (err) {
-          // Map custom errors to TerminalError (step-level first, then global)
-          const terminalError = resolveTerminalError(err, errorMapper);
-          if (terminalError) {
-            throw terminalError;
-          }
-          throw err;
-        }
-      },
-      runOptions
-    );
-
-    // 2️⃣ If permanentFailure, throw without registering compensation
-    if (response.failed) {
-      throw new restate.TerminalError(response.errorMessage || "Step failed permanently");
-    }
-
-    // 3️⃣ Register compensation AFTER success (only for completed steps) - only if compensate is provided
-    if (opts.compensate) {
-      const compensateFn = opts.compensate; // Capture for closure
-      compensations.push(() =>
-        runWithOptions(
-          ctx,
-          `compensate:${opts.name}`,
-          () => compensateFn(response.compensationData),
-          compensationRunOptions
-        )
-      );
-    }
-
-    return response.output;
-  };
+/** Execute durable context operations directly, outside ctx.run. */
+export function createSagaContextStep<Input, Output, Data = Input, C extends restate.Context = restate.Context>(opts: {
+  name: string;
+  options?: Pick<SagaStepOptions, "asTerminalError">;
+  run: (args: { ctx: C; input: Input }) => Promise<StepResponse<Output, Data>>;
+  compensate?: (data: Data | Input, status: { ctx: C; failed: boolean }) => Promise<void>;
+}) {
+  const undo = opts.compensate;
+  return defineStep<SagaContext & { ctx: C }, Input, Output, Data>({
+    ...opts,
+    run: ({ ctx }, input) => opts.run({ ctx, input }),
+    compensate: undo && (({ ctx }, data, status) => undo(data, { ctx, ...status })),
+  }, "context");
 }

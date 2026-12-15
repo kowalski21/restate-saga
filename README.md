@@ -6,7 +6,7 @@ Saga pattern implementation for [Restate](https://restate.dev/) durable workflow
 
 ## Features
 
-- **Automatic compensation** - When a step fails, all previous steps are automatically rolled back in reverse order
+- **Automatic compensation** - Terminal failures trigger registered compensations in reverse order
 - **Flexible step types** - Choose between hybrid (`createSagaStep`) or strict (`createSagaStepStrict`) compensation modes
 - **Global error registry** - Register error classes that should always trigger compensation
 - **Composable workflows** - Embed workflows within workflows using `runAsStep`
@@ -189,6 +189,65 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 });
 ```
 
+### Choosing a step
+
+| Helper | What belongs in the callback | When rollback is registered |
+| --- | --- | --- |
+| `createSagaStep` and `createContainerStep` | Database, HTTP and other external effects inside `ctx.run` | Before execution |
+| Strict variants | External effects with a successful result | After success |
+| `createSagaContextStep` | Restate state, clients, timers, promises and coroutines | Before execution |
+
+The SDK [forbids context operations inside ctx.run](https://docs.restate.dev/develop/ts/durable-steps).
+Move those operations into a context step. Its callbacks replay, so journal external effects
+individually with `ctx.run`. A context step's compensation receives `{ ctx, failed }` as
+its second argument. When a step fails before returning data, the compensator receives
+the original input. See the [wallet](examples/04-virtual-object.ts) for a state snapshot and restore.
+
+Use `sagaIdempotencyKey(saga.ctx, "reserve:" + itemId)` in the handler to derive a
+stable key for an external request. Give each logical operation a distinct label,
+including an index for repeated items. Pass the key into the external step and use it
+with a provider that enforces idempotency.
+
+For durable coroutines, install `@restatedev/restate-sdk-gen` alongside the matching SDK.
+The [quote example](examples/10-coroutine.ts) calls `execute(ctx, operation)` inside a
+context step. Its two journal entries share one saga step. Use separate steps when
+operations require independent rollback. See [Restate coroutines](https://docs.restate.dev/develop/ts/concurrent-tasks).
+
+### Retry and rollback
+
+External steps accept `options.retry` and `options.compensationRetry`. Compensation
+inherits the forward retry policy by default. Both validate `maxRetryAttempts` at
+definition time as an integer from 0 through 4294967295. Five attempts include the
+first execution and up to four retries. Omit the field to leave attempts uncapped.
+Workflow-level `retryPolicy.maxAttempts` is separate.
+
+Pass the following options to a saga service, workflow or virtual object to continue
+after a terminal rollback failure.
+
+```typescript
+import type { SagaWorkflowOptions } from "@kowalski21/restate-saga";
+
+const options: SagaWorkflowOptions = {
+  compensationPolicy: { onFailure: "continue" },
+  onSagaEvent(event) {
+    if (event.type === "rollbackFinished" && event.failures.length) {
+      console.error(event.cause, event.failures, event.remaining);
+    }
+  },
+};
+```
+
+The default `"stop"` policy stops at the first terminal rollback failure. Both
+policies preserve the original terminal cause and log failed compensations.
+Failure indices are zero-based registration positions. Retryable failures propagate
+to Restate. Map business errors with `asTerminalError` at the handler or step level.
+Nested workflows apply their own mapping and share the parent's rollback policy.
+
+Observers receive synchronous `started`, `completed`, `compensating` and
+`rollbackFinished` notifications. Events can repeat on replay. Use them for diagnostics
+and keep business side effects in durable steps. Awilix scopes are also reconstructed
+on each attempt. Nested operations share that attempt's scope.
+
 ### Calling Restate Services
 
 Saga workflows can call other Restate services, Virtual Objects, and workflows using the typed client helpers.
@@ -198,10 +257,10 @@ Saga workflows can call other Restate services, Virtual Objects, and workflows u
 Use `serviceClient` to call regular Restate services from within a saga step:
 
 ```typescript
-import { createSagaStep, StepResponse, serviceClient } from "@kowalski21/restate-saga";
+import { createSagaContextStep, StepResponse, serviceClient } from "@kowalski21/restate-saga";
 import { inventoryService } from "./services/inventory.js";
 
-const checkAndReserve = createSagaStep({
+const checkAndReserve = createSagaContextStep({
   name: "CheckAndReserve",
   run: async ({ ctx, input }) => {
     // Call an external Restate service
@@ -233,10 +292,10 @@ const checkAndReserve = createSagaStep({
 Use `objectClient` to call keyed Virtual Objects:
 
 ```typescript
-import { objectClient } from "@kowalski21/restate-saga";
+import { objectClient, createSagaContextStep, StepResponse } from "@kowalski21/restate-saga";
 import { walletObject } from "./objects/wallet.js";
 
-const debitWallet = createSagaStep({
+const debitWallet = createSagaContextStep({
   name: "DebitWallet",
   run: async ({ ctx, input }) => {
     // Call a Virtual Object by key
@@ -304,14 +363,14 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 Use send clients for async calls that don't wait for completion:
 
 ```typescript
-import { serviceSendClient, workflowSendClient, objectSendClient } from "@kowalski21/restate-saga";
+import { createSagaContextStep, StepResponse, serviceSendClient, workflowSendClient, objectSendClient } from "@kowalski21/restate-saga";
 
-const completeOrder = createSagaStep({
+const completeOrder = createSagaContextStep({
   name: "CompleteOrder",
   run: async ({ ctx, input }) => {
     // Fire-and-forget: send email notification
-    const emailService = serviceSendClient(ctx, emailService);
-    await emailService.send({ to: input.email, template: "order-complete" });
+    const email = serviceSendClient(ctx, emailService);
+    await email.send({ to: input.email, template: "order-complete" });
 
     // Fire-and-forget: trigger analytics workflow
     const analytics = workflowSendClient(ctx, analyticsWorkflow);
@@ -902,7 +961,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
   {
     // Additional handlers (signals/queries)
     approve: async (ctx, input: { approved: boolean }) => {
-      ctx.resolvePromise("approval", input.approved);
+      await ctx.promise<boolean>("approval").resolve(input.approved);
     },
     getStatus: async (ctx) => {
       return ctx.promise<string>("status");
@@ -916,6 +975,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 ### Steps
 
 - `createSagaStep(opts)` - Create a step with hybrid compensation
+- `createSagaContextStep(opts)` - Compose durable context operations
 - `createSagaStepStrict(opts)` - Create a step with strict compensation
 - `StepResponse` - Response class for step results
 - `StepResponse.permanentFailure(message, data)` - Create a failure response

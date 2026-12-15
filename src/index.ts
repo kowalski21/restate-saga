@@ -36,7 +36,9 @@ export {
 } from "./error-registry.js";
 
 // Steps
-export { StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
+export { sagaIdempotencyKey } from "./execution.js";
+export type { CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
+export { createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
 
 // Workflows
 export type { SagaWorkflowService, SagaRestateWorkflowService } from "./workflows.js";

@@ -1,3 +1,5 @@
+import type { Context } from "@restatedev/restate-sdk";
+import { testServer } from "./server.js";
 /**
  * Integration tests for container dependency injection workflows.
  *
@@ -233,6 +235,7 @@ describe("Container Workflow Integration", () => {
       async (saga, input: { userId: string; amount: number; shouldFail: boolean }) => {
         const order = await createOrderStep(saga, { userId: input.userId, items: ["item1"] });
         const payment = await chargePaymentStep(saga, { amount: input.amount });
+        await saga.ctx.sleep(50);
         await failingStep(saga, { shouldFail: input.shouldFail });
         return { orderId: order.orderId, paymentId: payment.paymentId };
       }
@@ -265,6 +268,7 @@ describe("Container Workflow Integration", () => {
       async (saga, input: { userId: string; amount: number; shouldFail: boolean }) => {
         const order = await createOrderStep(saga, { userId: input.userId, items: ["item1"] });
         const payment = await paymentSubWf.runAsStep(saga, { amount: input.amount });
+        await saga.ctx.sleep(50);
         await failingStep(saga, { shouldFail: input.shouldFail });
         return { orderId: order.orderId, paymentId: payment.paymentId };
       }
@@ -273,6 +277,7 @@ describe("Container Workflow Integration", () => {
     const factoryWf = createFactoryWorkflow(container);
 
     restateTestEnvironment = await RestateTestEnvironment.start({
+      ...testServer,
       services: [orderWf, failingOrderWf, strictPaymentWf, paymentSubWf, parentWf, factoryWf],
     });
     restateIngress = clients.connect({
@@ -478,7 +483,7 @@ describe("Container Workflow Integration", () => {
   describe("defineContainerWorkflow", () => {
     it("creates workflow from factory with container", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { userId: string; amount: number }) => Promise<{
+        run: (ctx: Context, input: { userId: string; amount: number }) => Promise<{
           orderId: string;
           paymentId: string;
         }>;
@@ -517,8 +522,8 @@ describe("Container Workflow Integration", () => {
       expect(workflow1).not.toBe(workflow2);
       expect(workflow1.name).toBe(workflow2.name);
       // Restate SDK exposes service property, not handlers directly
-      expect(workflow1.service).toBeDefined();
-      expect(workflow2.service).toBeDefined();
+      expect(workflow1).toHaveProperty("service");
+      expect(workflow2).toHaveProperty("service");
     });
   });
 
@@ -651,6 +656,7 @@ describe("defineSagaFactory Integration", () => {
       const requestId = scope.cradle.requestId;
       scopeLog.push(`scope:dispose:${requestId}:${error ? "error" : "success"}`);
       await scope.dispose();
+      if (error && requestId === "req-dispose-fail") throw new Error("Cleanup failed");
     },
   });
 
@@ -716,6 +722,7 @@ describe("defineSagaFactory Integration", () => {
     async (saga, input: { customerId: string; amount: number; shouldFail: boolean; _ctx?: RequestContext }) => {
       const order = await createOrderStep(saga, { customerId: input.customerId });
       const payment = await chargePaymentStep(saga, { amount: input.amount });
+      await saga.ctx.sleep(50);
       await failingStep(saga, { shouldFail: input.shouldFail });
 
       return {
@@ -732,7 +739,7 @@ describe("defineSagaFactory Integration", () => {
     input: { amount: number }
   ) => {
     const payment = await chargePaymentStep(saga, { amount: input.amount });
-    return { paymentId: payment.paymentId, requestId: saga.services.requestId };
+    return { paymentId: payment.paymentId, requestId: saga.services.requestId, scope: saga.container };
   };
 
   const scopedParentWorkflow = createWorkflow(
@@ -742,7 +749,9 @@ describe("defineSagaFactory Integration", () => {
 
       // Call nested handler directly (shares scope)
       const payment = await paymentHandler(saga, { amount: input.amount });
+      if (payment.scope !== saga.container) throw new Error("Nested scope changed");
 
+      await saga.ctx.sleep(50);
       await failingStep(saga, { shouldFail: input.shouldFail });
 
       return {
@@ -767,6 +776,7 @@ describe("defineSagaFactory Integration", () => {
     const parentWf = scopedParentWorkflow(rootContainer);
 
     restateTestEnvironment = await RestateTestEnvironment.start({
+      ...testServer,
       services: [checkoutWf, failingWf, parentWf],
     });
     restateIngress = clients.connect({
@@ -787,7 +797,7 @@ describe("defineSagaFactory Integration", () => {
   describe("scope creation", () => {
     it("creates scoped container per workflow invocation", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
+        run: (ctx: Context, input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
           orderId: string;
           paymentId: string;
           requestId: string;
@@ -813,7 +823,7 @@ describe("defineSagaFactory Integration", () => {
 
     it("each invocation gets its own scope", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
+        run: (ctx: Context, input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
           orderId: string;
           paymentId: string;
           requestId: string;
@@ -840,14 +850,15 @@ describe("defineSagaFactory Integration", () => {
       expect(result2.requestId).toBe("req-B");
 
       // Both scopes should be created
-      expect(scopeLog.filter((l) => l.startsWith("scope:create:"))).toHaveLength(2);
+      const requests = new Set(scopeLog.filter(l => l.startsWith("scope:create:")));
+      expect(requests).toEqual(new Set(["scope:create:req-A", "scope:create:req-B"]));
     });
   });
 
   describe("scoped services", () => {
     it("provides scoped services in step run function", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
+        run: (ctx: Context, input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
           orderId: string;
           paymentId: string;
           requestId: string;
@@ -869,7 +880,7 @@ describe("defineSagaFactory Integration", () => {
 
     it("provides scoped services in compensate function", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: {
+        run: (ctx: Context, input: {
           customerId: string;
           amount: number;
           shouldFail: boolean;
@@ -901,7 +912,7 @@ describe("defineSagaFactory Integration", () => {
   describe("scope disposal", () => {
     it("disposes scope on successful completion", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<unknown>;
+        run: (ctx: Context, input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<unknown>;
       }>({
         name: "ScopedCheckoutWorkflow",
       });
@@ -917,7 +928,7 @@ describe("defineSagaFactory Integration", () => {
 
     it("disposes scope on failure", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: {
+        run: (ctx: Context, input: {
           customerId: string;
           amount: number;
           shouldFail: boolean;
@@ -934,7 +945,7 @@ describe("defineSagaFactory Integration", () => {
           shouldFail: true,
           _ctx: { requestId: "req-dispose-fail", userId: "disposeFailUser" },
         })
-      ).rejects.toThrow();
+      ).rejects.toThrow("Intentional factory failure");
 
       // Wait for compensations and disposal
       await new Promise((r) => setTimeout(r, 500));
@@ -946,7 +957,7 @@ describe("defineSagaFactory Integration", () => {
   describe("nested workflows", () => {
     it("nested handler shares parent scope", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: {
+        run: (ctx: Context, input: {
           customerId: string;
           amount: number;
           shouldFail: boolean;
@@ -969,9 +980,10 @@ describe("defineSagaFactory Integration", () => {
 
       expect(result.requestId).toBe("req-nested");
 
-      // Only one scope should be created (parent's)
+      // Each replay reconstructs the same logical request.
       const createLogs = scopeLog.filter((l) => l.startsWith("scope:create:"));
-      expect(createLogs).toHaveLength(1);
+      expect(createLogs.length).toBeGreaterThan(1);
+      expect(new Set(createLogs).size).toBe(1);
       expect(createLogs[0]).toBe("scope:create:req-nested");
 
       // Both steps should use the same scoped context
@@ -981,7 +993,7 @@ describe("defineSagaFactory Integration", () => {
 
     it("compensations from nested handler join parent stack", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: {
+        run: (ctx: Context, input: {
           customerId: string;
           amount: number;
           shouldFail: boolean;
@@ -1020,7 +1032,7 @@ describe("defineSagaFactory Integration", () => {
   describe("default context handling", () => {
     it("uses default context when _ctx not provided", async () => {
       const client = restateIngress.serviceClient<{
-        run: (input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
+        run: (ctx: Context, input: { customerId: string; amount: number; _ctx?: RequestContext }) => Promise<{
           orderId: string;
           paymentId: string;
           requestId: string;

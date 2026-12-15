@@ -1,0 +1,39 @@
+# Restate Saga compatibility and reliability
+
+Work branch `improve/restate-compatibility` from `main`. The groups below track the review backlog. No release or version bump is implied.
+
+## Maintenance
+
+- [x] Validate both retry policies when creating ordinary, strict and container steps. Cover the unsigned 32-bit boundaries, omitted limits, invalid durations and interval factors. Document that the initial attempt counts. See [#3](https://github.com/kowalski21/restate-saga/issues/3) and [SDK #806](https://github.com/restatedev/sdk-typescript/issues/806).
+- [x] Update the development SDK, client and Testcontainers to [1.19.0](https://github.com/restatedev/sdk-typescript/releases/tag/v1.19.0). Pin the integration server to [1.8.1](https://github.com/restatedev/restate/releases/tag/v1.8.1) in [server.ts](tests/integration/server.ts).
+- [x] Resolve handler-level terminal errors before rollback, including child workflows. Preserve the primary error if scope disposal also fails.
+- [x] Move wallet state access outside journaled external actions, restore balance and history on rollback, and test a failed transfer against real server state. See [wallet example](examples/04-virtual-object.ts).
+- [x] Fix factory and client signatures in tests. Compile all ten examples and test the public declarations from an installed tarball.
+- [x] Add [CI](.github/workflows/ci.yml) for clean installation, typechecking, build, package smoke tests, unit tests and Docker integration tests.
+
+## Execution and rollback
+
+- [x] Share registration, retry handling, error mapping and compensation across ordinary and container steps. Centralize scope disposal for service and workflow factories. See [execution.ts](src/execution.ts) and [container.ts](src/container.ts).
+- [x] Keep the default stop policy. Allow opt-in continuation after terminal rollback failures. Report typed failures and unattempted counts while preserving the original cause. Propagate retryable failures.
+- [x] Add context-aware steps for clients, state and timers. Keep external steps inside ctx.run. Document the [execution boundaries](https://docs.restate.dev/develop/ts/durable-steps).
+- [x] Derive options from the native service, workflow and object types. Strip saga-only options before registration.
+- [x] Test forced replay after three successful steps, transient retry, cancellation while waiting, cancellation during rollback, rollback across suspension and strict registration. See [workflow tests](tests/integration/workflow.test.ts).
+- [x] Check nested rollback and scoped dependency recreation on replay. Verify each nested handler shares the current parent scope and distinct requests remain isolated.
+- [x] Cover observer failures, nested error mapping, rollback policy and retry bounds in [execution tests](tests/execution.test.ts).
+
+## Observability and composition
+
+- [x] Expose lifecycle notifications, typed compensation failures and invocation-based idempotency keys. Document replay behavior and operation label uniqueness in the [README](README.md#retry-and-rollback).
+- [x] Evaluate [durable coroutines](https://docs.restate.dev/develop/ts/concurrent-tasks) using the [quote example](examples/10-coroutine.ts) and run it against the pinned server. The generator package stays a development dependency. Consumers using this example install it explicitly.
+
+## Local verification
+
+| Command | Result |
+| --- | --- |
+| `npm ci` | Clean dependency installation |
+| `npm run typecheck` | Source, tests and examples passed |
+| `npm run build` | JavaScript and declarations emitted |
+| `npm run smoke -- 1.10.0` and `npm run smoke -- 1.19.0` | Packed consumer import and strict type checks passed |
+| `npm test` | 96 tests passed in 8 files with Docker and forced replay |
+
+The runtime suite uses SDK 1.19.0. The minimum peer check covers package imports and consumer types only. The smoke fixture includes Awilix and the Standard Schema types. Forced replay exercises journal recovery across suspensions, without physically restarting the server. The GitHub Actions workflow awaits its first hosted run.

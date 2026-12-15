@@ -11,85 +11,46 @@
 import * as restate from "@restatedev/restate-sdk";
 import {
   createSagaVirtualObject,
-  createSagaStep,
+  createSagaContextStep,
   StepResponse,
 } from "../src/index.js";
 
-// Define steps for wallet operations
+type Change = { amount: number; description: string };
+type Snapshot = { balance: number | null; history: string[] | null };
 
-const creditAccount = createSagaStep<
-  { ctx: restate.ObjectContext; amount: number; description: string },
-  { newBalance: number; transactionId: string },
-  { transactionId: string; amount: number }
->({
-  name: "CreditAccount",
-  run: async ({ input }) => {
-    const balance = (await input.ctx.get<number>("balance")) || 0;
-    const newBalance = balance + input.amount;
-    const transactionId = `txn_${Date.now()}`;
+function walletStep(direction: 1 | -1) {
+  return createSagaContextStep<
+    Change,
+    { newBalance: number; transactionId: string },
+    Snapshot,
+    restate.ObjectContext
+  >({
+    name: direction === 1 ? "Credit" : "Debit",
+    run: async ({ ctx, input }) => {
+      const balance = await ctx.get<number>("balance");
+      const history = await ctx.get<string[]>("history");
+      const newBalance = (balance ?? 0) + direction * input.amount;
+      if (!Number.isFinite(input.amount) || input.amount <= 0 || newBalance < 0) {
+        throw new restate.TerminalError("Invalid amount or insufficient funds");
+      }
+      const transactionId = ctx.rand.uuidv4();
+      ctx.set("balance", newBalance);
+      ctx.set("history", [...(history ?? []),
+        transactionId + ": " + direction * input.amount + " (" + input.description + ")"]);
+      return new StepResponse({ newBalance, transactionId }, { balance, history });
+    },
+    compensate: async (data, { ctx }) => {
+      if (!("balance" in data)) return;
+      if (data.balance === null) ctx.clear("balance");
+      else ctx.set("balance", data.balance);
+      if (data.history === null) ctx.clear("history");
+      else ctx.set("history", data.history);
+    },
+  });
+}
 
-    input.ctx.set("balance", newBalance);
-
-    // Store transaction in history
-    const history = (await input.ctx.get<string[]>("history")) || [];
-    history.push(`${transactionId}: +${input.amount} (${input.description})`);
-    input.ctx.set("history", history);
-
-    return new StepResponse(
-      { newBalance, transactionId },
-      { transactionId, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    if ("transactionId" in data) {
-      console.log(
-        `Compensating credit: reversing ${data.amount} for txn ${data.transactionId}`
-      );
-      // Note: In a real app, you'd need the ctx to update state
-      // This compensation is tracked for the saga but state reversal
-      // would need to be handled by a subsequent debit
-    }
-  },
-});
-
-const debitAccount = createSagaStep<
-  { ctx: restate.ObjectContext; amount: number; description: string },
-  { newBalance: number; transactionId: string },
-  { transactionId: string; amount: number }
->({
-  name: "DebitAccount",
-  run: async ({ input }) => {
-    const balance = (await input.ctx.get<number>("balance")) || 0;
-
-    if (balance < input.amount) {
-      return StepResponse.permanentFailure("Insufficient funds", {
-        transactionId: "",
-        amount: input.amount,
-      });
-    }
-
-    const newBalance = balance - input.amount;
-    const transactionId = `txn_${Date.now()}`;
-
-    input.ctx.set("balance", newBalance);
-
-    const history = (await input.ctx.get<string[]>("history")) || [];
-    history.push(`${transactionId}: -${input.amount} (${input.description})`);
-    input.ctx.set("history", history);
-
-    return new StepResponse(
-      { newBalance, transactionId },
-      { transactionId, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    if ("transactionId" in data && data.transactionId) {
-      console.log(
-        `Compensating debit: reversing ${data.amount} for txn ${data.transactionId}`
-      );
-    }
-  },
-});
+const creditAccount = walletStep(1);
+const debitAccount = walletStep(-1);
 
 // Create the Wallet Virtual Object
 export const wallet = createSagaVirtualObject(
@@ -109,7 +70,6 @@ export const wallet = createSagaVirtualObject(
 
     deposit: async (saga, ctx, input: { amount: number; description?: string }) => {
       const result = await creditAccount(saga, {
-        ctx,
         amount: input.amount,
         description: input.description || "Deposit",
       });
@@ -122,7 +82,6 @@ export const wallet = createSagaVirtualObject(
 
     withdraw: async (saga, ctx, input: { amount: number; description?: string }) => {
       const result = await debitAccount(saga, {
-        ctx,
         amount: input.amount,
         description: input.description || "Withdrawal",
       });
@@ -140,7 +99,6 @@ export const wallet = createSagaVirtualObject(
     ) => {
       // Step 1: Debit from this wallet
       const debit = await debitAccount(saga, {
-        ctx,
         amount: input.amount,
         description: `Transfer to ${input.toWalletId}`,
       });
@@ -165,7 +123,6 @@ export const wallet = createSagaVirtualObject(
     ) => {
       // Debit original currency
       const debit = await debitAccount(saga, {
-        ctx,
         amount: input.fromAmount,
         description: `Exchange (sell at rate ${input.rate})`,
       });
@@ -173,7 +130,6 @@ export const wallet = createSagaVirtualObject(
       // Credit converted amount
       // If this fails, the debit is automatically rolled back
       const credit = await creditAccount(saga, {
-        ctx,
         amount: input.toAmount,
         description: `Exchange (buy at rate ${input.rate})`,
       });
