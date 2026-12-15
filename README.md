@@ -24,55 +24,46 @@ npm install @kowalski21/restate-saga
 
 ## Quick Start
 
+Use `createSagaResultStep` when an external action returns everything needed to undo it.
+Type the input once. TypeScript infers the result, compensation argument and workflow output.
+
 ```typescript
-import {
-  createSagaWorkflow,
-  createSagaStep,
-  StepResponse,
-} from "@kowalski21/restate-saga";
+import { createSagaResultStep, createSagaWorkflow } from "@kowalski21/restate-saga";
 
-// Define a step with compensation
-const reserveInventory = createSagaStep({
+type Order = { productId: string; quantity: number; amount: number };
+
+declare const inventory: {
+  reserve(productId: string, quantity: number): Promise<{ reservationId: string }>;
+  release(id: string): Promise<void>;
+};
+declare const payments: {
+  charge(amount: number): Promise<{ paymentId: string }>;
+  refund(id: string): Promise<void>;
+};
+
+const reserve = createSagaResultStep({
   name: "ReserveInventory",
-  run: async ({ input }) => {
-    const reservation = await inventoryService.reserve(input.productId, input.quantity);
-    return new StepResponse(
-      { reservationId: reservation.id },  // Output
-      { reservationId: reservation.id }   // Compensation data
-    );
-  },
-  compensate: async (data) => {
-    await inventoryService.release(data.reservationId);
-  },
+  run: (order: Order) => inventory.reserve(order.productId, order.quantity),
+  compensate: ({ reservationId }) => inventory.release(reservationId),
 });
 
-// Define another step
-const chargePayment = createSagaStep({
+const charge = createSagaResultStep({
   name: "ChargePayment",
-  run: async ({ input }) => {
-    const payment = await paymentService.charge(input.amount);
-    return new StepResponse(
-      { paymentId: payment.id },
-      { paymentId: payment.id, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    await paymentService.refund(data.paymentId, data.amount);
-  },
+  run: (amount: number) => payments.charge(amount),
+  compensate: ({ paymentId }) => payments.refund(paymentId),
 });
 
-// Create the workflow
-export const checkoutWorkflow = createSagaWorkflow(
-  "CheckoutWorkflow",
-  async (saga, input: { productId: string; quantity: number; amount: number }) => {
-    // If chargePayment fails, reserveInventory.compensate() runs automatically
-    const inventory = await reserveInventory(saga, input);
-    const payment = await chargePayment(saga, { amount: input.amount });
-
-    return { reservationId: inventory.reservationId, paymentId: payment.paymentId };
-  }
-);
+export const checkout = createSagaWorkflow("Checkout", async (saga, order: Order) => {
+  const reservation = await reserve(saga, order);
+  const payment = await charge(saga, order.amount);
+  return { ...reservation, ...payment };
+});
 ```
+
+**Result steps register compensation only after success.** If charging fails permanently,
+the reservation is released. If a charge could succeed externally before the provider
+throws, use `createSagaStep` with an idempotency key and a compensator that handles the
+original input. Keep `createSagaStepStrict` when rollback needs different data from the output.
 
 ## Core Concepts
 
@@ -194,7 +185,7 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 | Helper | What belongs in the callback | When rollback is registered |
 | --- | --- | --- |
 | `createSagaStep` and `createContainerStep` | Database, HTTP and other external effects inside `ctx.run` | Before execution |
-| Strict variants | External effects with a successful result | After success |
+| Strict variants and `createSagaResultStep` | External effects with a successful result | After success |
 | `createSagaContextStep` | Restate state, clients, timers, promises and coroutines | Before execution |
 
 The SDK [forbids context operations inside ctx.run](https://docs.restate.dev/develop/ts/durable-steps).
@@ -410,6 +401,36 @@ const wallet = createSagaVirtualObject(
   }
 );
 ```
+
+### Inferring virtual object clients
+
+Use `defineSagaVirtualObject` for a client with autocomplete for exclusive and shared
+handlers. It uses the same runtime as `createSagaVirtualObject`. Existing definitions
+can keep their current factory and type arguments.
+
+```typescript
+import { defineSagaVirtualObject, objectClient } from "@kowalski21/restate-saga";
+import type { Context } from "@restatedev/restate-sdk";
+
+const counter = defineSagaVirtualObject("Counter", {
+  add: async (_saga, ctx, amount: number) => {
+    const total = ((await ctx.get<number>("total")) ?? 0) + amount;
+    ctx.set("total", total);
+    return total;
+  },
+}, {
+  read: async ctx => (await ctx.get<number>("total")) ?? 0,
+});
+
+async function update(ctx: Context) {
+  const client = objectClient(ctx, counter, "orders");
+  await client.add(1);
+  return client.read(); // inferred number after awaiting
+}
+```
+
+With a Restate ingress client, use `ingress.objectClient(counter, "orders")` directly.
+To share types across packages, export `InferObjectType<typeof counter>`.
 
 ## External Client Usage
 
@@ -974,6 +995,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 ### Steps
 
+- `createSagaResultStep(opts)` - Return plain results and compensate after success
 - `createSagaStep(opts)` - Create a step with hybrid compensation
 - `createSagaContextStep(opts)` - Compose durable context operations
 - `createSagaStepStrict(opts)` - Create a step with strict compensation

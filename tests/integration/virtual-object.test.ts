@@ -12,7 +12,7 @@ import { RestateTestEnvironment } from "@restatedev/restate-sdk-testcontainers";
 import * as clients from "@restatedev/restate-sdk-clients";
 import * as restate from "@restatedev/restate-sdk";
 import {
-  createSagaVirtualObject,
+  defineSagaVirtualObject,
   createSagaContextStep,
   StepResponse,
 } from "../../src/index.js";
@@ -74,7 +74,7 @@ const debitStep = createSagaContextStep<
 });
 
 // Virtual Object definition with explicit shared handler typing
-const accountObject = createSagaVirtualObject(
+const accountObject = defineSagaVirtualObject(
   "Account",
   {
     // Exclusive handlers with saga support
@@ -126,25 +126,6 @@ const accountObject = createSagaVirtualObject(
   }
 );
 
-// Helper to get typed account client
-// Uses type assertion due to SDK client internal type wrappers
-function getAccountClient(ingress: clients.Ingress, key: string) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return ingress.objectClient(accountObject, key) as any as {
-    initialize: (input: { initialBalance: number }) => Promise<
-      { success: true; balance: number } | { success: false; message: string }
-    >;
-    deposit: (input: { amount: number }) => Promise<{ success: true; newBalance: number }>;
-    withdraw: (input: { amount: number }) => Promise<{ success: true; newBalance: number }>;
-    transfer: (input: { toAccountId: string; amount: number }) => Promise<{
-      success: true;
-      newBalance: number;
-      transferId: string;
-    }>;
-    getBalance: () => Promise<{ balance: number }>;
-  };
-}
-
 describe("Saga Virtual Object Integration", () => {
   let restateTestEnvironment: RestateTestEnvironment;
   let restateIngress: clients.Ingress;
@@ -164,7 +145,7 @@ describe("Saga Virtual Object Integration", () => {
   });
 
   it("restores durable state after a failed transfer", async () => {
-    const account = getAccountClient(restateIngress, "failed-transfer");
+    const account = restateIngress.objectClient(accountObject, "failed-transfer");
     await account.initialize({ initialBalance: 75 });
     await expect(account.transfer({ amount: 20, toAccountId: "missing" })).rejects.toThrow("Unknown account");
     expect(await account.getBalance()).toEqual({ balance: 75 });
@@ -172,7 +153,7 @@ describe("Saga Virtual Object Integration", () => {
 
   describe("Initialization", () => {
     it("should initialize account with balance", async () => {
-      const account = getAccountClient(restateIngress, "init-test-1");
+      const account = restateIngress.objectClient(accountObject, "init-test-1");
 
       const result = await account.initialize({ initialBalance: 100 });
 
@@ -183,7 +164,7 @@ describe("Saga Virtual Object Integration", () => {
     });
 
     it("should reject re-initialization", async () => {
-      const account = getAccountClient(restateIngress, "init-test-2");
+      const account = restateIngress.objectClient(accountObject, "init-test-2");
 
       await account.initialize({ initialBalance: 50 });
       const result = await account.initialize({ initialBalance: 100 });
@@ -198,7 +179,7 @@ describe("Saga Virtual Object Integration", () => {
   describe("Deposit", () => {
     it("should deposit and update balance", async () => {
       operationLog.length = 0;
-      const account = getAccountClient(restateIngress, "deposit-test");
+      const account = restateIngress.objectClient(accountObject, "deposit-test");
 
       await account.initialize({ initialBalance: 100 });
       const result = await account.deposit({ amount: 50 });
@@ -212,7 +193,7 @@ describe("Saga Virtual Object Integration", () => {
   describe("Withdraw", () => {
     it("should withdraw when sufficient balance", async () => {
       operationLog.length = 0;
-      const account = getAccountClient(restateIngress, "withdraw-test-1");
+      const account = restateIngress.objectClient(accountObject, "withdraw-test-1");
 
       await account.initialize({ initialBalance: 100 });
       const result = await account.withdraw({ amount: 30 });
@@ -223,7 +204,7 @@ describe("Saga Virtual Object Integration", () => {
     });
 
     it("should reject withdrawal with insufficient balance", async () => {
-      const account = getAccountClient(restateIngress, "withdraw-test-2");
+      const account = restateIngress.objectClient(accountObject, "withdraw-test-2");
 
       await account.initialize({ initialBalance: 50 });
 
@@ -235,7 +216,7 @@ describe("Saga Virtual Object Integration", () => {
 
   describe("Shared handlers", () => {
     it("should read balance via shared handler", async () => {
-      const account = getAccountClient(restateIngress, "balance-test");
+      const account = restateIngress.objectClient(accountObject, "balance-test");
 
       await account.initialize({ initialBalance: 200 });
       await account.deposit({ amount: 50 });
@@ -249,7 +230,7 @@ describe("Saga Virtual Object Integration", () => {
   describe("State verification", () => {
     it("should persist state correctly", async () => {
       const accountId = "state-test";
-      const account = getAccountClient(restateIngress, accountId);
+      const account = restateIngress.objectClient(accountObject, accountId);
 
       await account.initialize({ initialBalance: 100 });
       await account.deposit({ amount: 25 });

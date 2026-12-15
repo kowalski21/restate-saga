@@ -114,3 +114,39 @@ export function createSagaVirtualObject<
     options: objectOptions,
   });
 }
+
+// The SDK supplies the object context. The saga parameter is local to the wrapper.
+type ObjectMethods<H> = {
+  [K in keyof H]: H[K] extends (saga: SagaObjectContext, ctx: restate.ObjectContext, ...args: infer A) => infer R
+    ? (ctx: restate.ObjectContext, ...args: A) => R
+    : never;
+};
+
+type ExclusiveMethods = Record<string, SagaObjectHandler<any, any>>;
+type SharedMethods = Record<string, (ctx: restate.ObjectSharedContext, input: any) => Promise<any>>;
+
+/** Like createSagaVirtualObject, with a precise SDK client for exclusive and shared handlers. */
+export function defineSagaVirtualObject<Name extends string, Exclusive extends ExclusiveMethods>(
+  name: Name,
+  handlers: Exclusive,
+  sharedHandlers?: undefined,
+  options?: SagaVirtualObjectOptions
+): restate.VirtualObjectDefinition<Name, ObjectMethods<Exclusive>>;
+export function defineSagaVirtualObject<
+  Name extends string,
+  Exclusive extends ExclusiveMethods,
+  Shared extends SharedMethods,
+>(
+  name: Name,
+  handlers: Exclusive,
+  sharedHandlers: Shared,
+  options?: SagaVirtualObjectOptions
+): restate.VirtualObjectDefinition<Name, Omit<ObjectMethods<Exclusive>, keyof Shared> & Shared>;
+export function defineSagaVirtualObject(
+  name: string,
+  handlers: ExclusiveMethods,
+  sharedHandlers?: SharedMethods,
+  options?: SagaVirtualObjectOptions
+) {
+  return createSagaVirtualObject(name, handlers, sharedHandlers, options);
+}

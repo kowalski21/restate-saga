@@ -177,7 +177,9 @@ export type InferServiceType<T> = T extends { handlers: infer H; name: infer N e
  */
 export type InferObjectType<T> = T extends { handlers: infer H; name: infer N extends string }
   ? restate.VirtualObjectDefinition<N, H>
-  : never;
+  : T extends restate.VirtualObjectDefinition<string, infer Methods>
+    ? unknown extends Methods ? never : T
+    : never;
 
 // =============================================================================
 // Internal Types for Restate SDK Integration

@@ -37,3 +37,10 @@ Work branch `improve/restate-compatibility` from `main`. The groups below track 
 | `npm test` | 96 tests passed in 8 files with Docker and forced replay |
 
 The runtime suite uses SDK 1.19.0. The minimum peer check covers package imports and consumer types only. The smoke fixture includes Awilix and the Standard Schema types. Forced replay exercises journal recovery across suspensions, without physically restarting the server. The GitHub Actions workflow awaits its first hosted run.
+
+## Additive developer experience improvements
+
+- [x] Add `createSagaResultStep` for plain async results with success-only compensation. Exercise retries, cancellation, replay and falsy results.
+- [x] Add `defineSagaVirtualObject` for typed SDK clients. Remove the handwritten account client from integration tests. Keep the existing factory and explicit client generics.
+- [x] Check input and output inference, invalid calls and legacy signatures in both packed consumer fixtures. Typecheck the new README snippets.
+- [x] Rerun typecheck, build and Docker tests. All 97 tests passed across 8 files.

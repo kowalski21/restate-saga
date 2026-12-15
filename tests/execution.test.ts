@@ -3,6 +3,7 @@ import { CancelledError, TerminalError, type Context } from "@restatedev/restate
 import {
   createContainerStep,
   createContainerStepStrict,
+  createSagaResultStep,
   createSagaStep,
   createSagaStepStrict,
   createSagaWorkflow,
@@ -142,5 +143,28 @@ describe("rollback", () => {
     const saga = context();
     await expect(executeSaga(saga, options, async () => 2)).resolves.toBe(2);
     expect(sagaIdempotencyKey(saga.ctx, "order:1")).toBe("inv_test:order:1");
+  });
+});
+
+describe("plain result steps", () => {
+  it("registers only successful results, including falsy values", async () => {
+    const saga = context();
+    const run = vi.fn(async (_label: string, action: () => Promise<unknown>) => action());
+    Object.assign(saga.ctx, { run });
+    const undo = vi.fn(async (_value: number) => {});
+    const step = createSagaResultStep({
+      name: "count",
+      run: async (input: number) => {
+        if (input < 0) throw new TerminalError("negative");
+        return input;
+      },
+      compensate: undo,
+    });
+    await expect(executeSaga(saga, undefined, async () => {
+      expect(await step(saga, 0)).toBe(0);
+      await step(saga, -1);
+    })).rejects.toThrow("negative");
+    expect(undo).toHaveBeenCalledExactlyOnceWith(0);
+    expect(run.mock.calls.map(([label]) => label)).toEqual(["count", "count", "compensate:count"]);
   });
 });

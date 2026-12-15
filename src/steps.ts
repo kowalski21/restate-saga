@@ -228,3 +228,24 @@ export function createSagaContextStep<Input, Output, Data = Input, C extends res
     compensate: undo && (({ ctx }, data, status) => undo(data, { ctx, ...status })),
   }, "context");
 }
+
+/**
+ * An external step whose successful result is also its rollback data.
+ * Use createSagaStep when a failed action may need compensation.
+ */
+export function createSagaResultStep<Input = void, Output = void>(config: {
+  name: string;
+  run: (input: Input) => Promise<Output>;
+  compensate?: (result: Output) => Promise<void>;
+  options?: SagaStepOptions;
+}) {
+  return createSagaStepStrict<Input, Output, Output>({
+    name: config.name,
+    options: config.options,
+    run: async ({ input }) => {
+      const result = await config.run(input);
+      return new StepResponse(result, result);
+    },
+    compensate: config.compensate,
+  });
+}

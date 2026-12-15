@@ -15,7 +15,7 @@ import * as clients from "@restatedev/restate-sdk-clients";
 import {
   createSagaWorkflow,
   createSagaContextStep,
-  createSagaStepStrict,
+  createSagaResultStep,
   createSagaStep,
   StepResponse,
   registerTerminalErrors,
@@ -108,13 +108,13 @@ const validationWorkflow = createSagaWorkflow(
 type ValidationWorkflowService = InferServiceType<typeof validationWorkflow>;
 
 const attempts: string[] = [];
-const durableStep = createSagaStepStrict({
+const durableStep = createSagaResultStep({
   name: "Reserve",
   options: { retry: { maxRetryAttempts: 2, initialRetryInterval: 10 } },
-  run: async ({ input }: { input: string }) => {
+  run: async (input: string) => {
     attempts.push(input);
     if (input === "first" && attempts.length === 1) throw new Error("temporary");
-    return new StepResponse(input, input);
+    return input;
   },
   compensate: async (id) => {
     attempts.push("undo:" + id);

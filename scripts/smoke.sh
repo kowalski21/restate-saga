@@ -10,6 +10,46 @@ npm install --no-audit --no-fund --ignore-scripts ./*.tgz "@restatedev/restate-s
 cat > consumer.ts <<'TS'
 import { createSagaWorkflow, createSagaStep, StepResponse } from "@kowalski21/restate-saga";
 import type { InferServiceType } from "@kowalski21/restate-saga";
+import { createSagaResultStep, defineSagaVirtualObject, objectClient, objectSendClient } from "@kowalski21/restate-saga";
+import type { InferObjectType } from "@kowalski21/restate-saga";
+const reserve = createSagaResultStep({
+  name: "reserve",
+  run: async (quantity: number) => ({ id: String(quantity) }),
+  compensate: async result => {
+    result.id.toUpperCase();
+    // @ts-expect-error The result has no quantity field.
+    result.quantity;
+  },
+});
+const legacy = {
+  name: "Legacy",
+  handlers: { ping: async (_: unknown, value: string) => value.length },
+};
+const ping = defineSagaVirtualObject("Ping", { ping: async () => "pong" });
+const wallet = defineSagaVirtualObject("Wallet", {
+  deposit: async (_saga, _ctx, input: { amount: number }) => input.amount,
+}, {
+  balance: async ctx => (await ctx.get<number>("balance")) ?? 0,
+});
+function walletClient(ctx: import("@restatedev/restate-sdk").Context) {
+  const legacyResult: Promise<number> = objectClient(ctx, legacy, "key").ping("value");
+  const legacyExplicit: Promise<number> = objectClient<typeof legacy>(ctx, legacy, "key").ping("value");
+  const pong: Promise<string> = objectClient(ctx, ping, "key").ping();
+  // @ts-expect-error A missing shared handler should not create an index signature.
+  objectClient(ctx, ping, "key").unknown();
+  const direct = ctx.objectClient<InferObjectType<typeof wallet>>({ name: "Wallet" }, "key");
+  const total: Promise<number> = direct.balance();
+  const client = objectClient(ctx, wallet, "key");
+  const amount: Promise<number> = client.deposit({ amount: 5 });
+  // @ts-expect-error Unknown method
+  client.withdraw();
+  // @ts-expect-error Invalid deposit input
+  client.deposit({ amount: "5" });
+  // @ts-expect-error Shared handler takes no business input
+  direct.balance(3);
+  // @ts-expect-error Send clients check the same input
+  objectSendClient(ctx, wallet, "key").deposit({ amount: false });
+}
 const step = createSagaStep({
   name: "double",
   run: async ({ input }: { input: number }) => new StepResponse(input * 2, input),

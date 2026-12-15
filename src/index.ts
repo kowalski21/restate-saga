@@ -38,14 +38,14 @@ export {
 // Steps
 export { sagaIdempotencyKey } from "./execution.js";
 export type { CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
-export { createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
+export { createSagaResultStep, createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
 
 // Workflows
 export type { SagaWorkflowService, SagaRestateWorkflowService } from "./workflows.js";
 export { createSagaWorkflow, createSagaRestateWorkflow } from "./workflows.js";
 
 // Virtual Objects
-export { createSagaVirtualObject } from "./virtual-objects.js";
+export { createSagaVirtualObject, defineSagaVirtualObject } from "./virtual-objects.js";
 
 // Client Helpers
 export type { WorkflowInput, WorkflowOutput } from "./clients.js";
