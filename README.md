@@ -2,7 +2,7 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-kowalski21%2Frestate--saga-blue?logo=github)](https://github.com/kowalski21/restate-saga)
 
-Saga pattern implementation for [Restate](https://restate.dev/) durable workflows with automatic compensation.
+**restate-saga** is a TypeScript business transaction orchestration library built on [Restate](https://restate.dev/), with automatic compensation, type-safe steps, and support for both plain functions and dependency injection.
 
 ## Features
 
