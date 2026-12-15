@@ -37,10 +37,11 @@ export {
 
 // Steps
 export { sagaIdempotencyKey } from "./execution.js";
-export type { CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
+export type { CompensationContext, CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
 export { createSagaResultStep, createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
 
 // Workflows
+export { sagaWorkflow, type SagaBuilder } from "./builder.js";
 export type { SagaWorkflowService, SagaRestateWorkflowService } from "./workflows.js";
 export { createSagaWorkflow, createSagaRestateWorkflow } from "./workflows.js";
 
@@ -90,6 +91,7 @@ export type {
   SagaFactory,
 } from "./container.js";
 export {
+  createContainerResultStep,
   createContainerStep,
   createContainerStepStrict,
   createContainerWorkflow,

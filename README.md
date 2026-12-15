@@ -65,6 +65,99 @@ the reservation is released. If a charge could succeed externally before the pro
 throws, use `createSagaStep` with an idempotency key and a compensator that handles the
 original input. Keep `createSagaStepStrict` when rollback needs different data from the output.
 
+## Compose and test a workflow
+
+Use `sagaWorkflow(name, firstStep)` for a linear sequence. Each `.step()` receives
+the previous output and shares the rollback stack. Use `.map()` for deterministic
+transformations of the previous output and original input. Restate can replay those
+transformations. Put external operations in steps.
+
+```typescript
+import { TerminalError } from "@restatedev/restate-sdk";
+import { createSagaResultStep, sagaWorkflow } from "@kowalski21/restate-saga";
+import { createSagaTest } from "@kowalski21/restate-saga/testing";
+
+const released: string[] = [];
+const hold = createSagaResultStep({
+  name: "Hold",
+  run: async (order: { id: string; amount: number }) => order.id,
+  compensate: async id => { released.push(id); },
+});
+const pay = createSagaResultStep({
+  name: "Pay",
+  run: async (amount: number) => {
+    if (amount <= 0) throw new TerminalError("Invalid amount");
+    return { paid: amount };
+  },
+});
+
+const checkout = sagaWorkflow("Checkout", hold)
+  .map((_id, order) => order.amount)
+  .step(pay)
+  .build({ compensationPolicy: { onFailure: "continue" } });
+
+const test = createSagaTest();
+try {
+  await test.run(checkout, { id: "A1", amount: 0 });
+} catch (error) {
+  if (!(error instanceof TerminalError)) throw error;
+}
+console.log(test.calls); // ["Hold", "Pay", "compensate:Hold"]
+console.log(released);   // ["A1"]
+```
+
+Builders are immutable. `.build(options)` returns the same service type as
+`createSagaWorkflow`, including `runAsStep`. Use a handler directly for branching or loops.
+
+### Local tests
+
+Run `npm run test:unit` without Docker. The optional `/testing` export uses no test
+framework. Pass a step, handler or built saga service and its input to `test.run`.
+Each run gets a fresh rollback stack. The runner accumulates `calls` and `events`
+across runs. Service options apply unless overridden in `createSagaTest(options)`.
+Set `invocationId` for deterministic idempotency keys.
+
+**Callbacks execute for real.** Inject fake dependencies. The runner executes each
+`ctx.run` once and supplies a request ID and console. Use the Docker integration suite
+for retries, replay, cancellation, state, RPCs and timers.
+
+### Typed rollback data and diagnostics
+
+Hybrid steps keep their existing compensation arguments. The status argument now
+includes a discriminated `source` and `data` pair.
+
+| Source | Type of status.data | When it applies |
+| --- | --- | --- |
+| `input` | Original input | The action threw or supplied no compensation data |
+| `response` | Compensation data | The action supplied data, including a partial failure |
+
+Check `status.source` to narrow `status.data`. Check `status.failed` separately to
+learn whether the action succeeded. See the [checkout example](examples/01-basic-checkout.ts).
+The same status is available in context and container steps.
+
+On `rollbackFinished`, each terminal failure includes the registration `index`,
+`error` and optional `stepName`. Directly registered callbacks may have no name.
+Use the index to distinguish repeated calls to the same step.
+
+### Container result steps
+
+Use `createContainerResultStep<Services>()` or the scoped factory's
+`createResultStep`. They infer the rollback argument from the successful result.
+
+```typescript
+import { createContainerResultStep } from "@kowalski21/restate-saga";
+
+type Services = {
+  charge(amount: number): Promise<{ id: string }>;
+  refund(id: string): Promise<void>;
+};
+const charge = createContainerResultStep<Services>()({
+  name: "Charge",
+  run: ({ services }, amount: number) => services.charge(amount),
+  compensate: ({ services }, payment) => services.refund(payment.id),
+});
+```
+
 ## Core Concepts
 
 ### Saga Pattern
@@ -1004,6 +1097,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 ### Workflows
 
+- `sagaWorkflow(name, firstStep)` - Chain typed steps and build a service
 - `createSagaWorkflow(name, handler, options?)` - Create a saga workflow service
 - `createSagaRestateWorkflow(name, run, handlers?, options?)` - Create a Restate Workflow with saga support
 
@@ -1032,6 +1126,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 - `defineSagaFactory<RootCradle, ScopedCradle>(config)` - Create a scoped workflow factory (recommended)
 - `createContainerStep<TCradle>()` - Create a step with DI support
+- `createContainerResultStep<TCradle>()` - Compensate successful results with scoped services
 - `createContainerStepStrict<TCradle>()` - Create a strict step with DI support
 - `createContainerWorkflow(container, name, handler, options?)` - Create a workflow with container
 - `createContainerRestateWorkflow(container, name, run, handlers?, options?)` - Create a Restate Workflow with container

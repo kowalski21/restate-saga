@@ -1,4 +1,4 @@
-import { executeNested, executeSaga, nativeOptions, defineStep } from "./execution.js";
+import { executeNested, executeSaga, nativeOptions, defineStep, type CompensationContext } from "./execution.js";
 import * as restate from "@restatedev/restate-sdk";
 import type { AwilixContainer } from "awilix";
 import type {
@@ -347,7 +347,13 @@ export type ContainerStepConfig<TCradle extends object, Input, Output, Compensat
  */
 export function createContainerStep<TCradle extends object>() {
   return function <Input, Output, CompensationData = Input>(
-    config: ContainerStepConfig<TCradle, Input, Output, CompensationData>
+    config: Omit<ContainerStepConfig<TCradle, Input, Output, CompensationData>, "compensate"> & {
+      compensate?: (
+        saga: ContainerSagaContext<TCradle>,
+        data: CompensationData | Input,
+        status: CompensationContext<Input, CompensationData>
+      ) => Promise<void>;
+    }
   ) {
     return defineStep(config, "external");
   };
@@ -390,6 +396,25 @@ export function createContainerStepStrict<TCradle extends object>() {
       ...config,
       compensate: undo && ((saga, data) => undo(saga, data as CompensationData)),
     }, "strict");
+  };
+}
+
+/** Return a plain result and compensate it only after a successful external action. */
+export function createContainerResultStep<Cradle extends object>() {
+  const strict = createContainerStepStrict<Cradle>();
+  return function <Input = void, Output = void>(config: {
+    name: string;
+    options?: SagaStepOptions;
+    run: (saga: ContainerSagaContext<Cradle>, input: Input) => Promise<Output>;
+    compensate?: (saga: ContainerSagaContext<Cradle>, result: Output) => Promise<void>;
+  }) {
+    return strict<Input, Output, Output>({
+      ...config,
+      run: async (saga, input) => {
+        const result = await config.run(saga, input);
+        return new StepResponse(result, result);
+      },
+    });
   };
 }
 
@@ -871,7 +896,9 @@ async function handleScopeDisposal(
  */
 export function defineSagaFactory<RootCradle extends object, ScopedCradle extends object>(
   config: SagaFactoryConfig<RootCradle, ScopedCradle>
-): SagaFactory<RootCradle, ScopedCradle> {
+): SagaFactory<RootCradle, ScopedCradle> & {
+  createResultStep: ReturnType<typeof createContainerResultStep<ScopedCradle>>;
+} {
   const { createScope, disposeScope } = config;
 
   async function withScope<C extends restate.Context, T>(
@@ -981,6 +1008,7 @@ export function defineSagaFactory<RootCradle extends object, ScopedCradle extend
     },
 
     // Convenience: pre-typed step creators
+    createResultStep: createContainerResultStep<ScopedCradle>(),
     createStep: createContainerStep<ScopedCradle>(),
     createStepStrict: createContainerStepStrict<ScopedCradle>(),
   };

@@ -1,6 +1,6 @@
 import type * as restate from "@restatedev/restate-sdk";
 import type { SagaContext, SagaStepOptions } from "./types.js";
-import { defineStep } from "./execution.js";
+import { defineStep, type CompensationContext } from "./execution.js";
 
 /**
  * Response object for saga steps.
@@ -145,7 +145,7 @@ export function createSagaStep<Input, Output, CompensationData = Input>(opts: {
     input: Input;
   }) => Promise<StepResponse<Output, CompensationData>>;
   /** Optional compensation function. If not provided, no rollback action is registered. */
-  compensate?: (data: CompensationData | Input, context: { failed: boolean }) => Promise<void>;
+  compensate?: (data: CompensationData | Input, context: CompensationContext<Input, CompensationData>) => Promise<void>;
 }) {
   const undo = opts.compensate;
   return defineStep<SagaContext, Input, Output, CompensationData>({
@@ -219,7 +219,7 @@ export function createSagaContextStep<Input, Output, Data = Input, C extends res
   name: string;
   options?: Pick<SagaStepOptions, "asTerminalError">;
   run: (args: { ctx: C; input: Input }) => Promise<StepResponse<Output, Data>>;
-  compensate?: (data: Data | Input, status: { ctx: C; failed: boolean }) => Promise<void>;
+  compensate?: (data: Data | Input, status: { ctx: C } & CompensationContext<Input, Data>) => Promise<void>;
 }) {
   const undo = opts.compensate;
   return defineStep<SagaContext & { ctx: C }, Input, Output, Data>({

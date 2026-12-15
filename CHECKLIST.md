@@ -44,3 +44,12 @@ The runtime suite uses SDK 1.19.0. The minimum peer check covers package imports
 - [x] Add `defineSagaVirtualObject` for typed SDK clients. Remove the handwritten account client from integration tests. Keep the existing factory and explicit client generics.
 - [x] Check input and output inference, invalid calls and legacy signatures in both packed consumer fixtures. Typecheck the new README snippets.
 - [x] Rerun typecheck, build and Docker tests. All 97 tests passed across 8 files.
+
+## Workflow authoring and local testing
+
+- [x] Add the immutable `sagaWorkflow` builder. Verify chain inference, incompatible inputs, independent branches and execution on Restate.
+- [x] Expose typed rollback data through `status.source` and `status.data`. Cover thrown errors, partial failures with compensation data and successful operations. Keep the original data argument and `status.failed`.
+- [x] Add `createContainerResultStep` and the scoped factory's `createResultStep`. Exercise scoped payment refunds during replay.
+- [x] Export `createSagaTest` from `@kowalski21/restate-saga/testing`. Verify local call order, configured rollback policy, lifecycle events and unsupported operations. Callbacks execute once with real user code.
+- [x] Include step names in terminal rollback diagnostics. Keep the registration index for repeated and manually registered compensations.
+- [x] Typecheck the [README examples](README.md#compose-and-test-a-workflow), build declarations and run both packed SDK fixtures. Passed 62 Docker-free tests and 103 total tests including Docker integration.

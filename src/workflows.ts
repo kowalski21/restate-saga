@@ -2,11 +2,18 @@ import { executeNested, executeSaga, nativeOptions } from "./execution.js";
 import * as restate from "@restatedev/restate-sdk";
 import type {
   SagaContext,
+  SagaStep,
   SagaWorkflowContext,
   SagaWorkflowOptions,
   SagaRestateWorkflowOptions,
   AnySagaContext,
 } from "./types.js";
+
+// Keep the service's public shape unchanged while exposing its original handler to local tests.
+export const serviceHandlers = new WeakMap<object, {
+  handler: SagaStep<never, unknown>;
+  options?: SagaWorkflowOptions;
+}>();
 
 /**
  * Return type for createSagaWorkflow that includes runAsStep capability.
@@ -123,6 +130,7 @@ export function createSagaWorkflow<Name extends string, Input, Output>(
     options: serviceOptions,
   });
 
+  serviceHandlers.set(service, { handler, options });
   // Add runAsStep capability
   return Object.assign(service, {
     runAsStep: (parentSaga: AnySagaContext, input: Input): Promise<Output> => {

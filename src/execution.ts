@@ -4,7 +4,14 @@ import type { SagaContext, SagaStepOptions, StepRetryPolicy, ErrorMapper } from 
 import type { StepResponse } from "./steps.js";
 import { resolveTerminalError } from "./error-registry.js";
 
-export type CompensationFailure = { index: number; error: TerminalError };
+export type CompensationFailure = { index: number; stepName?: string; error: TerminalError };
+
+export type CompensationContext<Input, Data> = { failed: boolean } & (
+  | { source: "input"; data: Input }
+  | { source: "response"; data: Data }
+);
+
+const stepNames = new WeakMap<() => Promise<void>, string>();
 export type SagaEvent =
   | { type: "started" | "completed" }
   | { type: "compensating"; cause: TerminalError }
@@ -59,13 +66,17 @@ export async function executeSaga<T>(
     let remaining = saga.compensations.length;
     while (remaining) {
       const index = --remaining;
+      const undo = saga.compensations[index];
       try {
-        await saga.compensations[index]();
+        await undo();
       } catch (failure) {
         const mapped = terminal(failure, options?.asTerminalError);
         if (!mapped) throw failure;
-        failures.push({ index, error: mapped });
-        saga.ctx.console.error("Terminal compensation failure", index, mapped);
+        const stepName = stepNames.get(undo);
+        failures.push(
+          stepName === undefined ? { index, error: mapped } : { index, stepName, error: mapped }
+        );
+        saga.ctx.console.error("Terminal compensation failure", index, stepName, mapped);
         if (options?.compensationPolicy?.onFailure !== "continue") break;
       }
     }
@@ -95,7 +106,7 @@ type Step<S, I, O, D> = {
   name: string;
   options?: SagaStepOptions;
   run: (saga: S, input: I) => Promise<StepResponse<O, D>>;
-  compensate?: (saga: S, data: D | I, status: { failed: boolean }) => Promise<void>;
+  compensate?: (saga: S, data: D | I, status: CompensationContext<I, D>) => Promise<void>;
 };
 
 export function defineStep<S extends SagaContext, I, O, D>(
@@ -117,21 +128,22 @@ export function defineStep<S extends SagaContext, I, O, D>(
       if (mode === "context") return mapped();
       return retry ? saga.ctx.run(label, mapped, retry) : saga.ctx.run(label, mapped);
     }
-    let failed = true;
-    let data: I | D = input;
+    let status: CompensationContext<I, D> = { source: "input", data: input, failed: true };
     function register() {
-      if (compensate)
-        saga.compensations.push(() =>
-          invoke("compensate:" + name, () => compensate(saga, data, { failed }), rollback)
-        );
+      if (!compensate) return;
+      const undo = () =>
+        invoke("compensate:" + name, () => compensate(saga, status.data, status), rollback);
+      stepNames.set(undo, name);
+      saga.compensations.push(undo);
     }
     if (mode !== "strict") register();
     const response = await invoke(name, () => config.run(saga, input), forward);
-    if (mode === "strict" || response.compensationData !== undefined)
-      data = response.compensationData;
+    if (mode === "strict" || response.compensationData !== undefined) {
+      status = { source: "response", data: response.compensationData, failed: response.failed };
+    }
     if (response.failed)
       throw new TerminalError(response.errorMessage || "Step failed permanently");
-    failed = false;
+    if (status.source === "input") status.failed = false;
     if (mode === "strict") register();
     return response.output;
   };

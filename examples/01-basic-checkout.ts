@@ -23,10 +23,9 @@ const reserveInventory = createSagaStep<
     console.log(`Reserved ${input.quantity} of ${input.productId}`);
     return new StepResponse({ reservationId }, { reservationId });
   },
-  compensate: async (data) => {
-    // Release the reservation (use type guard for union type)
-    if ("reservationId" in data) {
-      console.log(`Released reservation ${data.reservationId}`);
+  compensate: async (_, status) => {
+    if (status.source === "response") {
+      console.log(`Released reservation ${status.data.reservationId}`);
     }
   },
 });
@@ -44,10 +43,10 @@ const chargePayment = createSagaStep<
     console.log(`Charged ${input.amount} ${input.currency}`);
     return new StepResponse({ paymentId }, { paymentId, amount: input.amount });
   },
-  compensate: async (data) => {
-    // Refund the payment (use type guard for union type)
-    if ("paymentId" in data) {
-      console.log(`Refunded ${data.amount} for payment ${data.paymentId}`);
+  compensate: async (_, status) => {
+    if (status.source === "response") {
+      const { amount, paymentId } = status.data;
+      console.log(`Refunded ${amount} for payment ${paymentId}`);
     }
   },
 });

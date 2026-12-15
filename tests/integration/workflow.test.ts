@@ -14,6 +14,7 @@ import { RestateTestEnvironment } from "@restatedev/restate-sdk-testcontainers";
 import * as clients from "@restatedev/restate-sdk-clients";
 import {
   createSagaWorkflow,
+  sagaWorkflow,
   createSagaContextStep,
   createSagaResultStep,
   createSagaStep,
@@ -76,14 +77,10 @@ const validationStep = createSagaStep<{ email: string }, { valid: boolean }, nul
 });
 
 // Test workflows with explicit type exports for SDK client compatibility
-const successWorkflow = createSagaWorkflow(
-  "SuccessWorkflow",
-  async (saga, input: { value: number }) => {
-    const s1 = await step1(saga, input);
-    const s2 = await step2(saga, s1);
-    return { finalValue: s2.final };
-  }
-);
+const successWorkflow = sagaWorkflow("SuccessWorkflow", step1)
+  .step(step2)
+  .map(({ final }) => ({ finalValue: final }))
+  .build();
 type SuccessWorkflowService = InferServiceType<typeof successWorkflow>;
 
 const failureWorkflow = createSagaWorkflow(

@@ -21,6 +21,34 @@ const reserve = createSagaResultStep({
     result.quantity;
   },
 });
+import { sagaWorkflow, createContainerResultStep } from "@kowalski21/restate-saga";
+import { createSagaTest } from "@kowalski21/restate-saga/testing";
+const chain = sagaWorkflow("Checkout", reserve);
+const checkout = chain.map(({ id }, quantity) => id + quantity.toFixed()).build();
+const local: Promise<string> = createSagaTest().run(checkout, 2);
+// @ts-expect-error The previous step returned an object, not a number.
+chain.step(reserve);
+// @ts-expect-error Input is inferred from reserve.
+createSagaTest().run(checkout, "2");
+createSagaStep<number, boolean, string>({
+  name: "rollback",
+  run: async ({ input }) => new StepResponse(true, String(input)),
+  compensate: async (data, status) => {
+    if (status.source === "input") status.data.toFixed();
+    else status.data.toUpperCase();
+    const legacy: string | number = data;
+    const failed: boolean = status.failed;
+  },
+});
+createContainerResultStep<{ prefix: string }>()({
+  name: "id",
+  run: async ({ services }, n: number) => services.prefix + n,
+  compensate: async (_, value) => {
+    value.toUpperCase();
+    // @ts-expect-error Result is a string
+    value.toFixed();
+  },
+});
 const legacy = {
   name: "Legacy",
   handlers: { ping: async (_: unknown, value: string) => value.length },
@@ -66,3 +94,4 @@ function consumer(ctx: import("@restatedev/restate-sdk").Context) {
 TS
 "$root/node_modules/.bin/tsc" --strict --noEmit --target ES2022 --module NodeNext consumer.ts
 node --input-type=module -e 'import { createSagaContextStep, createContainerStep } from "@kowalski21/restate-saga"'
+node --input-type=module -e 'import { createSagaTest } from "@kowalski21/restate-saga/testing"; await createSagaTest().run(async () => 42, undefined)'

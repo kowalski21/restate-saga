@@ -619,7 +619,7 @@ describe("defineSagaFactory Integration", () => {
   let rootContainer: AwilixContainer<RootCradle>;
 
   // Create the factory
-  const { createWorkflow, createStep } = defineSagaFactory<RootCradle, ScopedCradle>({
+  const { createWorkflow, createStep, createResultStep } = defineSagaFactory<RootCradle, ScopedCradle>({
     createScope: (root, input: { _ctx?: RequestContext }) => {
       const ctx = input._ctx ?? { requestId: "default", userId: "anonymous" };
       scopeLog.push(`scope:create:${ctx.requestId}`);
@@ -675,17 +675,15 @@ describe("defineSagaFactory Integration", () => {
     },
   });
 
-  const chargePaymentStep = createStep({
+  const chargePaymentStep = createResultStep({
     name: "FactoryChargePayment",
     run: async (saga, input: { amount: number }) => {
       const payment = await saga.services.paymentsService.charge(input.amount);
-      return new StepResponse({ paymentId: payment.id }, { paymentId: payment.id });
+      return { paymentId: payment.id };
     },
-    compensate: async (saga, data) => {
-      if ("paymentId" in data) {
-        await saga.services.paymentsService.refund(data.paymentId);
-        factoryCompensationLog.push(`compensate:payment:${data.paymentId}:${saga.services.requestId}`);
-      }
+    compensate: async (saga, { paymentId }) => {
+      await saga.services.paymentsService.refund(paymentId);
+      factoryCompensationLog.push(`compensate:payment:${paymentId}:${saga.services.requestId}`);
     },
   });
 
