@@ -19,3 +19,6 @@ jobs:
       - run: npm run smoke -- 1.19.0
       - run: docker pull restatedev/restate:1.8.1
       - run: npm test
+      - run: npm run test:e2e
+      - if: always()
+        run: npm run examples:down

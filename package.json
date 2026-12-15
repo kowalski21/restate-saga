@@ -30,7 +30,10 @@
     "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run smoke",
     "yalc:publish": "npm run build && yalc publish",
     "yalc:push": "npm run build && yalc push",
-    "smoke": "bash scripts/smoke.sh"
+    "smoke": "bash scripts/smoke.sh",
+    "examples:up": "bash e2e/up.sh",
+    "examples:down": "docker compose -f e2e/compose.yaml down",
+    "test:e2e": "npm run examples:up && node --test e2e/examples.test.mjs"
   },
   "peerDependencies": {
     "@restatedev/restate-sdk": "^1.10.0",

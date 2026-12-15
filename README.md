@@ -1248,23 +1248,52 @@ See the [`examples/`](./examples) directory for complete working examples:
 | [10-coroutine.ts](./examples/10-coroutine.ts) | Compose durable operations in a context step |
 | [11-inventory.ts](./examples/11-inventory.ts) | Prevent overselling with keyed reservations and idempotent release |
 
-To run an example:
+### Run all examples with Docker
+
+From a checkout with Node.js 22 or 24, npm, Bash and Docker Compose v2 or newer, run
 
 ```bash
-# Start Restate server
-restate-server
-
-# Run the example
-npx ts-node examples/01-basic-checkout.ts
-
-# Register with Restate
-restate deployments register http://localhost:9080
-
-# Invoke the workflow
-curl -X POST http://localhost:8080/CheckoutWorkflow/run \
-  -H "Content-Type: application/json" \
-  -d '{"productId": "SKU123", "quantity": 2, "amount": 99.99, "currency": "USD", "address": "123 Main St"}'
+npm ci
+npm run test:e2e
 ```
+
+This builds and packs the library, installs the tarball in an isolated consumer,
+checks its installed files against the build and compiles copies of the examples
+against the package import. Docker Compose starts Restate 1.8.1 and ten Node.js
+workers. The runner registers the workers and calls all eleven examples through
+Restate ingress. The server, journal, SDK and Docker workers are real. Payments,
+Directus, shipping and other external providers use the examples' in-memory fixtures.
+
+The [end-to-end suite](e2e/examples.test.mjs) checks idempotent requests, reverse
+rollback order, wallet state, concurrent reservations and workflow approvals.
+One test suspends an approval, restarts the scoped worker, then sends a signal
+and checks the original invocation's result. Run this stack for local development
+only. The API has no authentication, and repeated setup recreates the example workers.
+
+The stack stays running after tests. Open the [Restate UI](http://127.0.0.1:9070/ui/)
+or call checkout from your terminal.
+
+```bash
+curl -X POST http://127.0.0.1:8080/CheckoutWorkflow/run \
+  -H "Content-Type: application/json" \
+  -d '{"productId":"SKU123","quantity":2,"amount":99.99,"currency":"USD","address":"Accra"}'
+```
+
+Change the address to `FAIL` to trigger a refund and reservation release. Inspect
+the worker logs with `docker compose -f e2e/compose.yaml logs checkout`.
+
+| Command | Effect |
+| --- | --- |
+| `npm run examples:up` | Build, start and register all examples without running tests |
+| `node --test e2e/examples.test.mjs` | Rerun the HTTP checks against the running stack |
+| `npm run examples:down` | Stop the stack and keep the Restate data volume |
+
+Ingress and admin bind to loopback. If the ports are occupied, export
+`SAGA_INGRESS_PORT` and `SAGA_ADMIN_PORT` before starting the stack and use those
+ports in manual requests. Worker endpoints stay inside the Compose network.
+To avoid name collisions, examples 06, 07 and 08 use `ErrorOrderWorkflow`,
+`ContainerOrderWorkflow`, `DirectusOrderWorkflow` and `DirectusPaymentWorkflow`
+in Compose. Standalone service names are unchanged.
 
 ## License
 

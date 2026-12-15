@@ -194,7 +194,7 @@ const processShipping = createSagaStep<
 // ============================================================
 
 export const orderWorkflow = createSagaWorkflow(
-  "OrderWorkflow",
+  process.env.RESTATE_EXAMPLE_STACK ? "ErrorOrderWorkflow" : "OrderWorkflow",
   async (
     saga,
     input: {

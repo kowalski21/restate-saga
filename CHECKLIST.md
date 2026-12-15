@@ -60,3 +60,11 @@ The runtime suite uses SDK 1.19.0. The minimum peer check covers package imports
 - [x] Add `createSagaObjectStep` with a typed client, deterministic key selection, plain results and pre-registered rollback. Verify success and failure contexts with a native object.
 - [x] Document concurrency boundaries and include an [inventory example](examples/11-inventory.ts). Test competing checkouts, key isolation, repeat releases and a declined payment against Restate 1.8.1.
 - [x] Verify both SDK consumer fixtures, README snippet, typecheck and build. All 64 unit tests and 107 total tests passed.
+
+## Packed package end-to-end verification
+
+- [x] Run Restate 1.8.1 with ten isolated example workers and 18 registered services. Keep ingress and admin bound to localhost.
+- [x] Compile all eleven examples against the installed tarball and verify the installed distribution matches the local build.
+- [x] Fix Directus nested payment construction and approval signals. Verify both approval decisions, checkout idempotency, rollback order, wallet state and concurrent inventory reservations.
+- [x] Verify the server reports a suspended approval before restarting its worker. Signal and attach to the same workflow after restart.
+- [x] Repeat setup on the existing stack. All 12 end-to-end tests and 107 unit and integration tests passed locally. External systems are simulated by the examples. See [Docker setup](README.md#run-all-examples-with-docker).

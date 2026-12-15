@@ -104,7 +104,7 @@ export const checkoutWorkflow = createSagaWorkflow(
     // Step 3: Create shipment
     // If this fails, payment and inventory are automatically rolled back
     const shipment = await createShipment(saga, {
-      orderId: `order_${Date.now()}`,
+      orderId: `order_${saga.ctx.request().id}`,
       address: input.address,
     });
 

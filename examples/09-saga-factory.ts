@@ -309,9 +309,10 @@ const approvalWorkflow = createRestateWorkflow(
   {
     // Additional handlers (signals/queries)
     approve: async (ctx: restate.WorkflowSharedContext, input: { approved: boolean }) => {
-      ctx.promise<boolean>("approval").resolve(input.approved);
+      await ctx.promise<boolean>("approval").resolve(input.approved);
     },
-  }
+  },
+  { inactivityTimeout: { seconds: 1 } }
 );
 
 // =============================================================================
