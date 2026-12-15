@@ -158,7 +158,7 @@ const createShipment = createContainerStep<DirectusServices>()({
 
 // Payment workflow factory
 const createPaymentWorkflow = defineContainerWorkflow<DirectusServices>()(
-  "PaymentWorkflow",
+  process.env.RESTATE_EXAMPLE_STACK ? "DirectusPaymentWorkflow" : "PaymentWorkflow",
   async (saga, input: { orderId: string; amount: number }) => {
     const payment = await processPayment(saga, input);
     return { paymentId: payment.paymentId };
@@ -167,7 +167,7 @@ const createPaymentWorkflow = defineContainerWorkflow<DirectusServices>()(
 
 // Order workflow factory (nests payment workflow)
 const createOrderWorkflow = defineContainerWorkflow<DirectusServices>()(
-  "OrderWorkflow",
+  process.env.RESTATE_EXAMPLE_STACK ? "DirectusOrderWorkflow" : "OrderWorkflow",
   async (
     saga,
     input: {
@@ -175,8 +175,6 @@ const createOrderWorkflow = defineContainerWorkflow<DirectusServices>()(
       items: unknown[];
       amount: number;
       address: string;
-      // Reference to payment workflow (passed in closure)
-      _paymentWorkflow?: ReturnType<typeof createPaymentWorkflow>;
     }
   ) => {
     // Step 1: Create order
@@ -187,7 +185,7 @@ const createOrderWorkflow = defineContainerWorkflow<DirectusServices>()(
 
     // Step 2: Process payment via nested workflow
     // Uses parent's saga context - inherits services and compensation stack
-    const paymentWorkflow = input._paymentWorkflow!;
+    const paymentWorkflow = createPaymentWorkflow(saga.container);
     const payment = await paymentWorkflow.runAsStep(saga, {
       orderId: order.orderId,
       amount: input.amount,
@@ -209,7 +207,6 @@ const createOrderWorkflow = defineContainerWorkflow<DirectusServices>()(
 );
 
 // Long-running workflow with signals (Restate Workflow)
-// Note: For workflows with additional handlers, use createContainerRestateWorkflow directly
 const createApprovalWorkflow = defineContainerRestateWorkflow<DirectusServices>()(
   "ApprovalWorkflow",
   async (saga, ctx, input: { orderId: string; amount: number }) => {
@@ -234,8 +231,12 @@ const createApprovalWorkflow = defineContainerRestateWorkflow<DirectusServices>(
     });
 
     return { orderId: order.orderId, paymentId: payment.paymentId };
+  },
+  {
+    approve: async (ctx: restate.WorkflowSharedContext, input: { approved: boolean }) => {
+      await ctx.promise<boolean>("approval").resolve(input.approved);
+    },
   }
-  // Additional handlers (signals/queries) can be added via createContainerRestateWorkflow
 );
 
 // =============================================================================
@@ -273,6 +274,7 @@ async function simulateDirectusEndpoint() {
 
   endpoint.listen(9080);
 
+  if (process.env.RESTATE_EXAMPLE_STACK) return;
   console.log("Directus factory example listening on port 9080");
   console.log("");
   console.log("Available workflows:");

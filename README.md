@@ -2,12 +2,12 @@
 
 [![GitHub](https://img.shields.io/badge/GitHub-kowalski21%2Frestate--saga-blue?logo=github)](https://github.com/kowalski21/restate-saga)
 
-Saga pattern implementation for [Restate](https://restate.dev/) durable workflows with automatic compensation.
+**restate-saga** is a TypeScript business transaction orchestration library built on [Restate](https://restate.dev/), with automatic compensation, type-safe steps, and support for both plain functions and dependency injection.
 
 ## Features
 
-- **Automatic compensation** - When a step fails, all previous steps are automatically rolled back in reverse order
-- **Flexible step types** - Choose between hybrid (`createSagaStep`) or strict (`createSagaStepStrict`) compensation modes
+- **Automatic compensation** - Terminal failures trigger registered compensations in reverse order
+- **Flexible step types** - [Choose a step](#choosing-a-step) for plain results, separate rollback data, partial failures or Restate calls
 - **Global error registry** - Register error classes that should always trigger compensation
 - **Composable workflows** - Embed workflows within workflows using `runAsStep`
 - **Virtual Object support** - Saga pattern for stateful keyed entities
@@ -24,61 +24,149 @@ npm install @kowalski21/restate-saga
 
 ## Quick Start
 
+Use `createSagaResultStep` when an external action returns everything needed to undo it.
+Type the input once. TypeScript infers the result, compensation argument and workflow output.
+
+This example uses plain services without a dependency injection container. Replace the
+two `declare const` declarations with imports from your application. It assumes both
+services can report a definitive outcome for each operation.
+
 ```typescript
-import {
-  createSagaWorkflow,
-  createSagaStep,
-  StepResponse,
-} from "@kowalski21/restate-saga";
+import { createSagaResultStep, createSagaWorkflow } from "@kowalski21/restate-saga";
 
-// Define a step with compensation
-const reserveInventory = createSagaStep({
+type Order = { productId: string; quantity: number; amount: number };
+
+declare const inventory: {
+  reserve(productId: string, quantity: number): Promise<{ reservationId: string }>;
+  release(id: string): Promise<void>;
+};
+declare const payments: {
+  charge(amount: number): Promise<{ paymentId: string }>;
+  refund(id: string): Promise<void>;
+};
+
+const reserve = createSagaResultStep({
   name: "ReserveInventory",
-  run: async ({ input }) => {
-    const reservation = await inventoryService.reserve(input.productId, input.quantity);
-    return new StepResponse(
-      { reservationId: reservation.id },  // Output
-      { reservationId: reservation.id }   // Compensation data
-    );
-  },
-  compensate: async (data) => {
-    await inventoryService.release(data.reservationId);
-  },
+  run: (order: Order) => inventory.reserve(order.productId, order.quantity),
+  compensate: ({ reservationId }) => inventory.release(reservationId),
 });
 
-// Define another step
-const chargePayment = createSagaStep({
+const charge = createSagaResultStep({
   name: "ChargePayment",
-  run: async ({ input }) => {
-    const payment = await paymentService.charge(input.amount);
-    return new StepResponse(
-      { paymentId: payment.id },
-      { paymentId: payment.id, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    await paymentService.refund(data.paymentId, data.amount);
+  run: (amount: number) => payments.charge(amount),
+  compensate: ({ paymentId }) => payments.refund(paymentId),
+});
+
+export const checkout = createSagaWorkflow("Checkout", async (saga, order: Order) => {
+  const reservation = await reserve(saga, order);
+  const payment = await charge(saga, order.amount);
+  return { ...reservation, ...payment };
+});
+```
+
+**Result steps register compensation only after success.** If charging fails permanently,
+the reservation is released. If a charge could succeed externally before the provider
+throws, use `createSagaStep` with an idempotency key and a compensator that handles the
+original input. Keep `createSagaStepStrict` when rollback needs different data from the output.
+
+## Compose and test a workflow
+
+Use `sagaWorkflow(name, firstStep)` for a linear sequence. Each `.step()` receives
+the previous output and shares the rollback stack. Use `.map()` for deterministic
+transformations of the previous output and original input. Restate can replay those
+transformations. Put external operations in steps.
+
+```typescript
+import { TerminalError } from "@restatedev/restate-sdk";
+import { createSagaResultStep, sagaWorkflow } from "@kowalski21/restate-saga";
+import { createSagaTest } from "@kowalski21/restate-saga/testing";
+
+const released: string[] = [];
+const hold = createSagaResultStep({
+  name: "Hold",
+  run: async (order: { id: string; amount: number }) => order.id,
+  compensate: async id => { released.push(id); },
+});
+const pay = createSagaResultStep({
+  name: "Pay",
+  run: async (amount: number) => {
+    if (amount <= 0) throw new TerminalError("Invalid amount");
+    return { paid: amount };
   },
 });
 
-// Create the workflow
-export const checkoutWorkflow = createSagaWorkflow(
-  "CheckoutWorkflow",
-  async (saga, input: { productId: string; quantity: number; amount: number }) => {
-    // If chargePayment fails, reserveInventory.compensate() runs automatically
-    const inventory = await reserveInventory(saga, input);
-    const payment = await chargePayment(saga, { amount: input.amount });
+const checkout = sagaWorkflow("Checkout", hold)
+  .map((_id, order) => order.amount)
+  .step(pay)
+  .build({ compensationPolicy: { onFailure: "continue" } });
 
-    return { reservationId: inventory.reservationId, paymentId: payment.paymentId };
-  }
-);
+const test = createSagaTest();
+try {
+  await test.run(checkout, { id: "A1", amount: 0 });
+} catch (error) {
+  if (!(error instanceof TerminalError)) throw error;
+}
+console.log(test.calls); // ["Hold", "Pay", "compensate:Hold"]
+console.log(released);   // ["A1"]
+```
+
+Builders are immutable. `.build(options)` returns the same service type as
+`createSagaWorkflow`, including `runAsStep`. Use a handler directly for branching or loops.
+
+### Local tests
+
+Run `npm run test:unit` without Docker. The optional `/testing` export uses no test
+framework. Pass a step, handler or built saga service and its input to `test.run`.
+Each run gets a fresh rollback stack. The runner accumulates `calls` and `events`
+across runs. Service options apply unless overridden in `createSagaTest(options)`.
+Set `invocationId` for deterministic idempotency keys.
+
+**Callbacks execute for real.** Inject fake dependencies. The runner executes each
+`ctx.run` once and supplies a request ID and console. Use the Docker integration suite
+for retries, replay, cancellation, state, RPCs and timers.
+
+### Typed rollback data and diagnostics
+
+Hybrid steps keep their existing compensation arguments. The status argument now
+includes a discriminated `source` and `data` pair.
+
+| Source | Type of status.data | When it applies |
+| --- | --- | --- |
+| `input` | Original input | The action threw or supplied no compensation data |
+| `response` | Compensation data | The action supplied data, including a partial failure |
+
+Check `status.source` to narrow `status.data`. Check `status.failed` separately to
+learn whether the action succeeded. See the [checkout example](examples/01-basic-checkout.ts).
+The same status is available in context and container steps.
+
+On `rollbackFinished`, each terminal failure includes the registration `index`,
+`error` and optional `stepName`. Directly registered callbacks may have no name.
+Use the index to distinguish repeated calls to the same step.
+
+### Container result steps
+
+Use `createContainerResultStep<Services>()` or the scoped factory's
+`createResultStep`. They infer the rollback argument from the successful result.
+
+```typescript
+import { createContainerResultStep } from "@kowalski21/restate-saga";
+
+type Services = {
+  charge(amount: number): Promise<{ id: string }>;
+  refund(id: string): Promise<void>;
+};
+const charge = createContainerResultStep<Services>()({
+  name: "Charge",
+  run: ({ services }, amount: number) => services.charge(amount),
+  compensate: ({ services }, payment) => services.refund(payment.id),
+});
 ```
 
 ## Core Concepts
 
 ### Saga Pattern
 
-The saga pattern manages distributed transactions where each step has a corresponding compensation (undo) action. If a later step fails, all earlier compensations run in reverse order.
+A saga records how to undo completed work. A terminal failure starts rollback in reverse registration order. The [rollback policy](#retry-and-rollback) controls what happens if a compensation fails permanently.
 
 ```
 Step 1 → Step 2 → Step 3 (fails!)
@@ -86,61 +174,111 @@ Step 1 → Step 2 → Step 3 (fails!)
          Compensate 2 ← Compensate 1
 ```
 
-### Step Types
+### Choosing a step
 
-#### `createSagaStep` (Hybrid)
+| Helper | What `run` returns | What compensation receives | Registration |
+| --- | --- | --- | --- |
+| `createSagaResultStep` | A plain result | The same result | After success |
+| `createSagaStepStrict` | `StepResponse` | Separate rollback data | After success |
+| `createSagaStep` | `StepResponse` | Rollback data if supplied, otherwise the input | Before execution |
+| `createSagaContextStep` | `StepResponse` | The same fallback as a hybrid step, plus access to `ctx` | Before execution |
+| [`createSagaObjectStep`](#calling-a-virtual-object) | A plain result | The keyed client, original input and result when available | Before execution |
 
-Registers compensation **before** execution. Compensation runs even if the step fails partway through.
+The first three helpers wrap external work in `ctx.run`. Use a [context step](#durable-context-operations)
+for Restate state, timers and service calls. All five allow you to omit `compensate`.
+
+#### How `createSagaResultStep` works
+
+In the [checkout example](#quick-start), `reserve(saga, order)` gives the workflow
+the reservation returned by `inventory.reserve`. If that result is
+`{ reservationId: "res_123" }`, the saga also saves it for rollback. TypeScript
+infers the type of the `compensate` argument from `run`.
+
+| Checkout outcome | What happens to the reservation |
+| --- | --- |
+| Checkout succeeds | The reservation stays in place. |
+| Reservation itself fails permanently | This step has no successful result, so it registers no release. |
+| Payment encounters a retryable error | The reservation stays in place during retries. |
+| Payment fails permanently or cancellation triggers rollback after reservation | The saga calls `inventory.release("res_123")` when rollback reaches this step. |
+
+Under the hood, a result step uses the strict step implementation with
+`new StepResponse(result, result)`. The first value goes to the workflow and the
+second goes to compensation. Return only the fields you need in the durable result.
+
+#### `createSagaStepStrict` for separate rollback data
+
+Suppose checkout needs a reservation ID, but the inventory provider requires a
+separate release token to undo it. Keep the token out of the workflow output.
 
 ```typescript
-const step = createSagaStep({
-  name: "CreateOrder",
-  run: async ({ input }) => {
-    // Compensation is already registered at this point
-    const order = await orderService.create(input);
-    return new StepResponse(output, compensationData);
+import { createSagaStepStrict, StepResponse } from "@kowalski21/restate-saga";
+
+declare const inventory: {
+  hold(sku: string): Promise<{ id: string; releaseToken: string }>;
+  release(token: string): Promise<void>;
+};
+
+const hold = createSagaStepStrict({
+  name: "HoldInventory",
+  run: async ({ input: sku }: { input: string }) => {
+    const { id, releaseToken } = await inventory.hold(sku);
+    return new StepResponse({ reservationId: id }, { releaseToken });
   },
-  compensate: async (data, { failed }) => {
-    // `failed` tells you if the step threw an error
-    await orderService.cancel(data.orderId);
+  compensate: ({ releaseToken }) => inventory.release(releaseToken),
+});
+```
+
+#### `createSagaStep` for partial or uncertain outcomes
+
+A payment provider might accept a charge just before the connection drops.
+A result step cannot register a refund without a successful response. A hybrid
+step registers compensation first, so it can reconcile the charge by its original
+idempotency key if the failure becomes terminal.
+
+```typescript
+import { createSagaStep, StepResponse } from "@kowalski21/restate-saga";
+
+type Charge = { amount: number; idempotencyKey: string };
+type Receipt = { paymentId: string };
+
+declare const payments: {
+  charge(input: Charge): Promise<Receipt>;
+  refundOnce(paymentId: string): Promise<void>;
+  reconcileAndRefundIfCharged(key: string): Promise<void>;
+};
+
+const charge = createSagaStep<Charge, Receipt, Receipt>({
+  name: "ChargePayment",
+  run: async ({ input }) => {
+    const receipt = await payments.charge(input);
+    return new StepResponse(receipt, receipt);
+  },
+  compensate: async (_, status) => {
+    if (status.source === "response") {
+      await payments.refundOnce(status.data.paymentId);
+    } else {
+      await payments.reconcileAndRefundIfCharged(status.data.idempotencyKey);
+    }
   },
 });
 ```
 
-#### `createSagaStepStrict` (Medusa-style)
-
-Registers compensation **after** success. Use when compensation requires data that only exists after completion.
-
-```typescript
-const step = createSagaStepStrict({
-  name: "CreateOrder",
-  run: async ({ input }) => {
-    const order = await orderService.create(input);
-    return new StepResponse(
-      { orderId: order.id },
-      { orderId: order.id }  // Only available after success
-    );
-  },
-  compensate: async (data) => {
-    await orderService.cancel(data.orderId);
-  },
-});
-```
+If the provider reports a partial failure with a known payment ID, return
+`StepResponse.permanentFailure("Capture failed", { paymentId })`. The hybrid
+compensator receives that data with `source: "response"` and `failed: true`.
 
 ### Steps Without Compensation
 
-For validation, read-only operations, or idempotent actions, omit the `compensate` function:
+For a read-only lookup, omit `compensate`. The result is still journaled.
 
 ```typescript
-const validateInput = createSagaStep({
-  name: "ValidateInput",
-  run: async ({ input }) => {
-    if (!input.email) {
-      return StepResponse.permanentFailure("Email required", null);
-    }
-    return new StepResponse({ valid: true }, null);
-  },
-  // No compensate - validation has no side effects
+import { createSagaResultStep } from "@kowalski21/restate-saga";
+
+declare const catalog: { getPrice(sku: string): Promise<number> };
+
+const getPrice = createSagaResultStep({
+  name: "GetPrice",
+  run: (sku: string) => catalog.getPrice(sku),
 });
 ```
 
@@ -189,6 +327,59 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 });
 ```
 
+### Durable context operations
+
+The SDK [forbids context operations inside ctx.run](https://docs.restate.dev/develop/ts/durable-steps).
+Move those operations into a context step. Its callbacks replay, so journal external effects
+individually with `ctx.run`. A context step's compensation receives `{ ctx, failed }` as
+its second argument. When a step fails before returning data, the compensator receives
+the original input. See the [wallet](examples/04-virtual-object.ts) for a state snapshot and restore.
+
+Use `sagaIdempotencyKey(saga.ctx, "reserve:" + itemId)` in the handler to derive a
+stable key for an external request. Give each logical operation a distinct label,
+including an index for repeated items. Pass the key into the external step and use it
+with a provider that enforces idempotency.
+
+For durable coroutines, install `@restatedev/restate-sdk-gen` alongside the matching SDK.
+The [quote example](examples/10-coroutine.ts) calls `execute(ctx, operation)` inside a
+context step. Its two journal entries share one saga step. Use separate steps when
+operations require independent rollback. See [Restate coroutines](https://docs.restate.dev/develop/ts/concurrent-tasks).
+
+### Retry and rollback
+
+External steps accept `options.retry` and `options.compensationRetry`. Compensation
+inherits the forward retry policy by default. Both validate `maxRetryAttempts` at
+definition time as an integer from 0 through 4294967295. Five attempts include the
+first execution and up to four retries. Omit the field to leave attempts uncapped.
+Workflow-level `retryPolicy.maxAttempts` is separate.
+
+Pass the following options to a saga service, workflow or virtual object to continue
+after a terminal rollback failure.
+
+```typescript
+import type { SagaWorkflowOptions } from "@kowalski21/restate-saga";
+
+const options: SagaWorkflowOptions = {
+  compensationPolicy: { onFailure: "continue" },
+  onSagaEvent(event) {
+    if (event.type === "rollbackFinished" && event.failures.length) {
+      console.error(event.cause, event.failures, event.remaining);
+    }
+  },
+};
+```
+
+The default `"stop"` policy stops at the first terminal rollback failure. Both
+policies preserve the original terminal cause and log failed compensations.
+Failure indices are zero-based registration positions. Retryable failures propagate
+to Restate. Map business errors with `asTerminalError` at the handler or step level.
+Nested workflows apply their own mapping and share the parent's rollback policy.
+
+Observers receive synchronous `started`, `completed`, `compensating` and
+`rollbackFinished` notifications. Events can repeat on replay. Use them for diagnostics
+and keep business side effects in durable steps. Awilix scopes are also reconstructed
+on each attempt. Nested operations share that attempt's scope.
+
 ### Calling Restate Services
 
 Saga workflows can call other Restate services, Virtual Objects, and workflows using the typed client helpers.
@@ -198,10 +389,10 @@ Saga workflows can call other Restate services, Virtual Objects, and workflows u
 Use `serviceClient` to call regular Restate services from within a saga step:
 
 ```typescript
-import { createSagaStep, StepResponse, serviceClient } from "@kowalski21/restate-saga";
+import { createSagaContextStep, StepResponse, serviceClient } from "@kowalski21/restate-saga";
 import { inventoryService } from "./services/inventory.js";
 
-const checkAndReserve = createSagaStep({
+const checkAndReserve = createSagaContextStep({
   name: "CheckAndReserve",
   run: async ({ ctx, input }) => {
     // Call an external Restate service
@@ -230,29 +421,57 @@ const checkAndReserve = createSagaStep({
 
 #### Calling a Virtual Object
 
-Use `objectClient` to call keyed Virtual Objects:
+Use `createSagaObjectStep` to bind a step to a Virtual Object key. The helper
+provides a typed client for both the forward action and rollback. Return a plain
+result. Restate journals the object calls directly, outside `ctx.run`.
+
+In the [inventory example](examples/11-inventory.ts), each product ID selects
+a stock counter. Exclusive handlers serialize updates to that product. Different
+product keys can progress independently.
 
 ```typescript
-import { objectClient } from "@kowalski21/restate-saga";
-import { walletObject } from "./objects/wallet.js";
+import { createSagaObjectStep } from "@kowalski21/restate-saga";
+import { inventory } from "./examples/11-inventory.js";
 
-const debitWallet = createSagaStep({
-  name: "DebitWallet",
-  run: async ({ ctx, input }) => {
-    // Call a Virtual Object by key
-    const wallet = objectClient(ctx, walletObject, input.userId);
-    const result = await wallet.debit({ amount: input.amount });
+type ReserveInput = {
+  productId: string;
+  reservationId: string;
+  quantity: number;
+};
 
-    return new StepResponse(
-      { transactionId: result.transactionId },
-      { userId: input.userId, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    // Refund on failure...
-  },
+const reserveInventory = createSagaObjectStep({
+  name: "ReserveInventory",
+  object: inventory,
+  key: (input: ReserveInput) => input.productId,
+  run: ({ client, input }) =>
+    client.reserve({
+      reservationId: input.reservationId,
+      quantity: input.quantity,
+    }),
+  compensate: ({ client, input }) => client.release(input.reservationId),
 });
 ```
+
+Call `reserveInventory(saga, input)` from a workflow. Register both the workflow
+and the object with Restate. Use `defineSagaVirtualObject` or a native
+`restate.object` definition for typed methods.
+
+- `key(input)` must be deterministic. The helper selects the client once per
+  execution attempt and reuses it during rollback. Treat the input as immutable.
+- Both callbacks receive `client`, `input`, `key` and `ctx`. Compensation also
+  receives `failed` and `result`. If `run` threw, `failed` is true and `result`
+  is undefined. Otherwise `result` is the returned value.
+- Compensation is registered **before** the object call. Make release safe to
+  repeat, even if the reservation never completed. Use a unique, stable ID for
+  each logical reservation, including a line ID for multi-item checkouts.
+
+**Exclusive access lasts for one object handler.** Other checkouts can reserve
+stock while payment is pending. If two customers reserve 10 and 20 units from
+100, releasing the first hold leaves 80. Restoring a snapshot of 100 would
+erase the second customer's reservation.
+
+The example keeps released IDs to reject late duplicate requests. For production,
+plan retention for these records and recovery for abandoned holds.
 
 #### Remote Workflow Calls vs runAsStep
 
@@ -304,14 +523,14 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 Use send clients for async calls that don't wait for completion:
 
 ```typescript
-import { serviceSendClient, workflowSendClient, objectSendClient } from "@kowalski21/restate-saga";
+import { createSagaContextStep, StepResponse, serviceSendClient, workflowSendClient, objectSendClient } from "@kowalski21/restate-saga";
 
-const completeOrder = createSagaStep({
+const completeOrder = createSagaContextStep({
   name: "CompleteOrder",
   run: async ({ ctx, input }) => {
     // Fire-and-forget: send email notification
-    const emailService = serviceSendClient(ctx, emailService);
-    await emailService.send({ to: input.email, template: "order-complete" });
+    const email = serviceSendClient(ctx, emailService);
+    await email.send({ to: input.email, template: "order-complete" });
 
     // Fire-and-forget: trigger analytics workflow
     const analytics = workflowSendClient(ctx, analyticsWorkflow);
@@ -351,6 +570,36 @@ const wallet = createSagaVirtualObject(
   }
 );
 ```
+
+### Inferring virtual object clients
+
+Use `defineSagaVirtualObject` for a client with autocomplete for exclusive and shared
+handlers. It uses the same runtime as `createSagaVirtualObject`. Existing definitions
+can keep their current factory and type arguments.
+
+```typescript
+import { defineSagaVirtualObject, objectClient } from "@kowalski21/restate-saga";
+import type { Context } from "@restatedev/restate-sdk";
+
+const counter = defineSagaVirtualObject("Counter", {
+  add: async (_saga, ctx, amount: number) => {
+    const total = ((await ctx.get<number>("total")) ?? 0) + amount;
+    ctx.set("total", total);
+    return total;
+  },
+}, {
+  read: async ctx => (await ctx.get<number>("total")) ?? 0,
+});
+
+async function update(ctx: Context) {
+  const client = objectClient(ctx, counter, "orders");
+  await client.add(1);
+  return client.read(); // inferred number after awaiting
+}
+```
+
+With a Restate ingress client, use `ingress.objectClient(counter, "orders")` directly.
+To share types across packages, export `InferObjectType<typeof counter>`.
 
 ## External Client Usage
 
@@ -902,7 +1151,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
   {
     // Additional handlers (signals/queries)
     approve: async (ctx, input: { approved: boolean }) => {
-      ctx.resolvePromise("approval", input.approved);
+      await ctx.promise<boolean>("approval").resolve(input.approved);
     },
     getStatus: async (ctx) => {
       return ctx.promise<string>("status");
@@ -915,13 +1164,17 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 ### Steps
 
+- `createSagaResultStep(opts)` - Return plain results and compensate after success
 - `createSagaStep(opts)` - Create a step with hybrid compensation
+- `createSagaObjectStep(opts)` - Call and compensate through the same keyed Virtual Object client
+- `createSagaContextStep(opts)` - Compose durable context operations
 - `createSagaStepStrict(opts)` - Create a step with strict compensation
 - `StepResponse` - Response class for step results
 - `StepResponse.permanentFailure(message, data)` - Create a failure response
 
 ### Workflows
 
+- `sagaWorkflow(name, firstStep)` - Chain typed steps and build a service
 - `createSagaWorkflow(name, handler, options?)` - Create a saga workflow service
 - `createSagaRestateWorkflow(name, run, handlers?, options?)` - Create a Restate Workflow with saga support
 
@@ -950,6 +1203,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 - `defineSagaFactory<RootCradle, ScopedCradle>(config)` - Create a scoped workflow factory (recommended)
 - `createContainerStep<TCradle>()` - Create a step with DI support
+- `createContainerResultStep<TCradle>()` - Compensate successful results with scoped services
 - `createContainerStepStrict<TCradle>()` - Create a strict step with DI support
 - `createContainerWorkflow(container, name, handler, options?)` - Create a workflow with container
 - `createContainerRestateWorkflow(container, name, run, handlers?, options?)` - Create a Restate Workflow with container
@@ -991,24 +1245,55 @@ See the [`examples/`](./examples) directory for complete working examples:
 | [07-container-workflow.ts](./examples/07-container-workflow.ts) | Container-aware workflows with Awilix DI |
 | [08-directus-factory.ts](./examples/08-directus-factory.ts) | Factory pattern for Directus per-request containers |
 | [09-saga-factory.ts](./examples/09-saga-factory.ts) | Scoped workflow factory with `defineSagaFactory` (recommended for Directus) |
+| [10-coroutine.ts](./examples/10-coroutine.ts) | Compose durable operations in a context step |
+| [11-inventory.ts](./examples/11-inventory.ts) | Prevent overselling with keyed reservations and idempotent release |
 
-To run an example:
+### Run all examples with Docker
+
+From a checkout with Node.js 22 or 24, npm, Bash and Docker Compose v2 or newer, run
 
 ```bash
-# Start Restate server
-restate-server
-
-# Run the example
-npx ts-node examples/01-basic-checkout.ts
-
-# Register with Restate
-restate deployments register http://localhost:9080
-
-# Invoke the workflow
-curl -X POST http://localhost:8080/CheckoutWorkflow/run \
-  -H "Content-Type: application/json" \
-  -d '{"productId": "SKU123", "quantity": 2, "amount": 99.99, "currency": "USD", "address": "123 Main St"}'
+npm ci
+npm run test:e2e
 ```
+
+This builds and packs the library, installs the tarball in an isolated consumer,
+checks its installed files against the build and compiles copies of the examples
+against the package import. Docker Compose starts Restate 1.8.1 and ten Node.js
+workers. The runner registers the workers and calls all eleven examples through
+Restate ingress. The server, journal, SDK and Docker workers are real. Payments,
+Directus, shipping and other external providers use the examples' in-memory fixtures.
+
+The [end-to-end suite](e2e/examples.test.mjs) checks idempotent requests, reverse
+rollback order, wallet state, concurrent reservations and workflow approvals.
+One test suspends an approval, restarts the scoped worker, then sends a signal
+and checks the original invocation's result. Run this stack for local development
+only. The API has no authentication, and repeated setup recreates the example workers.
+
+The stack stays running after tests. Open the [Restate UI](http://127.0.0.1:9070/ui/)
+or call checkout from your terminal.
+
+```bash
+curl -X POST http://127.0.0.1:8080/CheckoutWorkflow/run \
+  -H "Content-Type: application/json" \
+  -d '{"productId":"SKU123","quantity":2,"amount":99.99,"currency":"USD","address":"Accra"}'
+```
+
+Change the address to `FAIL` to trigger a refund and reservation release. Inspect
+the worker logs with `docker compose -f e2e/compose.yaml logs checkout`.
+
+| Command | Effect |
+| --- | --- |
+| `npm run examples:up` | Build, start and register all examples without running tests |
+| `node --test e2e/examples.test.mjs` | Rerun the HTTP checks against the running stack |
+| `npm run examples:down` | Stop the stack and keep the Restate data volume |
+
+Ingress and admin bind to loopback. If the ports are occupied, export
+`SAGA_INGRESS_PORT` and `SAGA_ADMIN_PORT` before starting the stack and use those
+ports in manual requests. Worker endpoints stay inside the Compose network.
+To avoid name collisions, examples 06, 07 and 08 use `ErrorOrderWorkflow`,
+`ContainerOrderWorkflow`, `DirectusOrderWorkflow` and `DirectusPaymentWorkflow`
+in Compose. Standalone service names are unchanged.
 
 ## License
 

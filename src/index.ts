@@ -36,14 +36,18 @@ export {
 } from "./error-registry.js";
 
 // Steps
-export { StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
+export { createSagaObjectStep } from "./object-step.js";
+export { sagaIdempotencyKey } from "./execution.js";
+export type { CompensationContext, CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
+export { createSagaResultStep, createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";
 
 // Workflows
+export { sagaWorkflow, type SagaBuilder } from "./builder.js";
 export type { SagaWorkflowService, SagaRestateWorkflowService } from "./workflows.js";
 export { createSagaWorkflow, createSagaRestateWorkflow } from "./workflows.js";
 
 // Virtual Objects
-export { createSagaVirtualObject } from "./virtual-objects.js";
+export { createSagaVirtualObject, defineSagaVirtualObject } from "./virtual-objects.js";
 
 // Client Helpers
 export type { WorkflowInput, WorkflowOutput } from "./clients.js";
@@ -88,6 +92,7 @@ export type {
   SagaFactory,
 } from "./container.js";
 export {
+  createContainerResultStep,
   createContainerStep,
   createContainerStepStrict,
   createContainerWorkflow,

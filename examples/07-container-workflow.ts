@@ -175,7 +175,7 @@ const confirmOrder = createContainerStep<AppServices>()({
 
 export const orderWorkflow = createContainerWorkflow(
   container,
-  "OrderWorkflow",
+  process.env.RESTATE_EXAMPLE_STACK ? "ContainerOrderWorkflow" : "OrderWorkflow",
   async (
     saga,
     input: {

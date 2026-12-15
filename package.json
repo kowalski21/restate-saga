@@ -9,6 +9,10 @@
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "files": [
@@ -20,11 +24,16 @@
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
     "test": "vitest run",
+    "test:unit": "vitest run --exclude \"tests/integration/**\"",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build && npm run test",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.examples.json",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run smoke",
     "yalc:publish": "npm run build && yalc publish",
-    "yalc:push": "npm run build && yalc push"
+    "yalc:push": "npm run build && yalc push",
+    "smoke": "bash scripts/smoke.sh",
+    "examples:up": "bash e2e/up.sh",
+    "examples:down": "docker compose -f e2e/compose.yaml down",
+    "test:e2e": "npm run examples:up && node --test e2e/examples.test.mjs"
   },
   "peerDependencies": {
     "@restatedev/restate-sdk": "^1.10.0",
@@ -36,11 +45,12 @@
     }
   },
   "devDependencies": {
-    "awilix": "^12.0.2",
-    "@restatedev/restate-sdk": "^1.10.2",
-    "@restatedev/restate-sdk-clients": "^1.10.2",
-    "@restatedev/restate-sdk-testcontainers": "^1.10.2",
+    "@restatedev/restate-sdk": "^1.19.0",
+    "@restatedev/restate-sdk-clients": "^1.19.0",
+    "@restatedev/restate-sdk-gen": "^1.19.0",
+    "@restatedev/restate-sdk-testcontainers": "^1.19.0",
     "@types/node": "^22.0.0",
+    "awilix": "^12.0.2",
     "typescript": "^5.9.0",
     "vitest": "^4.0.0"
   },

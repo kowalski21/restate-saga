@@ -140,13 +140,22 @@ export function serviceSendClient<T extends RestateServiceDefinition>(
  * const balance = await wallet.getBalance();
  * ```
  */
+export function objectClient<Handlers>(
+  ctx: restate.Context,
+  definition: restate.VirtualObjectDefinition<string, Handlers> & { handlers?: never },
+  key: string
+): restate.Client<Handlers>;
 export function objectClient<T extends RestateObjectDefinition>(
   ctx: restate.Context,
   definition: T,
   key: string
+): restate.Client<T["handlers"]>;
+export function objectClient(
+  ctx: restate.Context,
+  definition: { name: string },
+  key: string
 ) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return ctx.objectClient(definition as any, key) as restate.Client<T["handlers"]>;
+  return ctx.objectClient(definition, key);
 }
 
 /**
@@ -157,11 +166,20 @@ export function objectClient<T extends RestateObjectDefinition>(
  * @param key - The object key (entity ID)
  * @returns A typed send client
  */
+export function objectSendClient<Handlers>(
+  ctx: restate.Context,
+  definition: restate.VirtualObjectDefinition<string, Handlers> & { handlers?: never },
+  key: string
+): restate.SendClient<Handlers>;
 export function objectSendClient<T extends RestateObjectDefinition>(
   ctx: restate.Context,
   definition: T,
   key: string
+): restate.SendClient<T["handlers"]>;
+export function objectSendClient(
+  ctx: restate.Context,
+  definition: { name: string },
+  key: string
 ) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return ctx.objectSendClient(definition as any, key) as restate.SendClient<T["handlers"]>;
+  return ctx.objectSendClient(definition, key);
 }

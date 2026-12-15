@@ -1,28 +1,19 @@
+import { executeNested, executeSaga, nativeOptions } from "./execution.js";
 import * as restate from "@restatedev/restate-sdk";
 import type {
   SagaContext,
+  SagaStep,
   SagaWorkflowContext,
   SagaWorkflowOptions,
   SagaRestateWorkflowOptions,
-  WorkflowRetryPolicy,
   AnySagaContext,
 } from "./types.js";
 
-/**
- * Convert WorkflowRetryPolicy to Restate service options format.
- * @internal
- */
-function toServiceRetryPolicy(policy?: WorkflowRetryPolicy): object | undefined {
-  if (!policy) return undefined;
-
-  return {
-    maxAttempts: policy.maxAttempts,
-    onMaxAttempts: policy.onMaxAttempts,
-    initialInterval: policy.initialInterval,
-    exponentiationFactor: policy.exponentiationFactor,
-    maxInterval: policy.maxInterval,
-  };
-}
+// Keep the service's public shape unchanged while exposing its original handler to local tests.
+export const serviceHandlers = new WeakMap<object, {
+  handler: SagaStep<never, unknown>;
+  options?: SagaWorkflowOptions;
+}>();
 
 /**
  * Return type for createSagaWorkflow that includes runAsStep capability.
@@ -122,17 +113,7 @@ export function createSagaWorkflow<Name extends string, Input, Output>(
   options?: SagaWorkflowOptions
 ): SagaWorkflowService<Name, Input, Output> {
   // Build service options
-  const serviceOptions = options
-    ? {
-        retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-        idempotencyRetention: options.idempotencyRetention,
-        journalRetention: options.journalRetention,
-        inactivityTimeout: options.inactivityTimeout,
-        abortTimeout: options.abortTimeout,
-        ingressPrivate: options.ingressPrivate,
-        asTerminalError: options.asTerminalError,
-      }
-    : undefined;
+  const serviceOptions = nativeOptions(options);
 
   const service = restate.service({
     name,
@@ -143,28 +124,20 @@ export function createSagaWorkflow<Name extends string, Input, Output>(
           compensations: [],
         };
 
-        try {
-          return await handler(saga, input);
-        } catch (e) {
-          if (e instanceof restate.TerminalError) {
-            for (const compensate of saga.compensations.reverse()) {
-              await compensate();
-            }
-          }
-          throw e;
-        }
+        return executeSaga(saga, options, () => handler(saga, input));
       },
     },
     options: serviceOptions,
   });
 
+  serviceHandlers.set(service, { handler, options });
   // Add runAsStep capability
   return Object.assign(service, {
     runAsStep: (parentSaga: AnySagaContext, input: Input): Promise<Output> => {
       // Execute the handler with the parent's saga context.
       // All steps will register their compensations with the parent's
       // compensation stack, so they run if the parent fails.
-      return handler(parentSaga as SagaContext, input);
+      return executeNested(options, () => handler(parentSaga as SagaContext, input));
     },
   }) as SagaWorkflowService<Name, Input, Output>;
 }
@@ -228,7 +201,7 @@ export type SagaRestateWorkflowService<Name extends string, Input, Output> = {
  *       return ctx.promise<string>("status");
  *     },
  *     cancel: async (ctx) => {
- *       ctx.resolvePromise("cancelled", true);
+ *       await ctx.promise<boolean>("cancelled").resolve(true);
  *     },
  *   },
  *   {
@@ -255,17 +228,7 @@ export function createSagaRestateWorkflow<
   options?: SagaRestateWorkflowOptions
 ): SagaRestateWorkflowService<Name, Input, Output> {
   // Build workflow options
-  const workflowOptions = options
-    ? {
-        retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-        idempotencyRetention: options.idempotencyRetention,
-        journalRetention: options.journalRetention,
-        inactivityTimeout: options.inactivityTimeout,
-        abortTimeout: options.abortTimeout,
-        ingressPrivate: options.ingressPrivate,
-        asTerminalError: options.asTerminalError,
-      }
-    : undefined;
+  const workflowOptions = nativeOptions(options);
 
   const workflow = restate.workflow({
     name,
@@ -276,16 +239,7 @@ export function createSagaRestateWorkflow<
           compensations: [],
         };
 
-        try {
-          return await run(saga, ctx, input);
-        } catch (e) {
-          if (e instanceof restate.TerminalError) {
-            for (const compensate of saga.compensations.reverse()) {
-              await compensate();
-            }
-          }
-          throw e;
-        }
+        return executeSaga(saga, options, () => run(saga, ctx, input));
       },
       ...handlers,
     },
@@ -296,7 +250,7 @@ export function createSagaRestateWorkflow<
   return Object.assign(workflow, {
     runAsStep: (parentSaga: SagaWorkflowContext, input: Input): Promise<Output> => {
       // Execute the handler with the parent's saga context and WorkflowContext.
-      return run(parentSaga, parentSaga.ctx, input);
+      return executeNested(options, () => run(parentSaga, parentSaga.ctx, input));
     },
   }) as SagaRestateWorkflowService<Name, Input, Output>;
 }

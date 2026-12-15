@@ -1,3 +1,4 @@
+import type { ExecutionOptions } from "./execution.js";
 import type * as restate from "@restatedev/restate-sdk";
 
 /**
@@ -28,7 +29,7 @@ export type Duration = {
  * Retry policy for step-level operations (ctx.run).
  */
 export type StepRetryPolicy = {
-  /** Max number of retry attempts before giving up */
+  /** Total attempts including the first run (0–4294967295). Omit for no attempt cap. */
   maxRetryAttempts?: number;
   /** Max duration of retries before giving up (ms or Duration) */
   maxRetryDuration?: Duration | number;
@@ -71,22 +72,7 @@ export type ErrorClass = new (...args: any[]) => Error;
 /**
  * Options for saga workflow (service-level).
  */
-export type SagaWorkflowOptions = {
-  /** Default retry policy for all handlers */
-  retryPolicy?: WorkflowRetryPolicy;
-  /** How long to retain idempotency keys */
-  idempotencyRetention?: Duration | number;
-  /** How long to retain execution journal */
-  journalRetention?: Duration | number;
-  /** Timeout for inactivity before suspension */
-  inactivityTimeout?: Duration | number;
-  /** Timeout before aborting after inactivity */
-  abortTimeout?: Duration | number;
-  /** If true, service can only be called from other services */
-  ingressPrivate?: boolean;
-  /** Map custom errors to TerminalError (non-retryable) */
-  asTerminalError?: ErrorMapper;
-};
+export type SagaWorkflowOptions = restate.ServiceOptions & ExecutionOptions;
 
 /**
  * Options for individual saga steps.
@@ -103,22 +89,7 @@ export type SagaStepOptions = {
 /**
  * Options for Restate workflow (workflow-level).
  */
-export type SagaRestateWorkflowOptions = {
-  /** Default retry policy for all handlers */
-  retryPolicy?: WorkflowRetryPolicy;
-  /** How long to retain idempotency keys */
-  idempotencyRetention?: Duration | number;
-  /** How long to retain execution journal */
-  journalRetention?: Duration | number;
-  /** Timeout for inactivity before suspension */
-  inactivityTimeout?: Duration | number;
-  /** Timeout before aborting after inactivity */
-  abortTimeout?: Duration | number;
-  /** If true, workflow can only be called from other services */
-  ingressPrivate?: boolean;
-  /** Map custom errors to TerminalError (non-retryable) */
-  asTerminalError?: ErrorMapper;
-};
+export type SagaRestateWorkflowOptions = restate.WorkflowOptions & ExecutionOptions;
 
 /**
  * Context for Restate Workflow saga handlers.
@@ -139,22 +110,7 @@ export type SagaObjectContext = {
 /**
  * Options for Restate virtual object (object-level).
  */
-export type SagaVirtualObjectOptions = {
-  /** Default retry policy for all handlers */
-  retryPolicy?: WorkflowRetryPolicy;
-  /** How long to retain idempotency keys */
-  idempotencyRetention?: Duration | number;
-  /** How long to retain execution journal */
-  journalRetention?: Duration | number;
-  /** Timeout for inactivity before suspension */
-  inactivityTimeout?: Duration | number;
-  /** Timeout before aborting after inactivity */
-  abortTimeout?: Duration | number;
-  /** If true, object can only be called from other services */
-  ingressPrivate?: boolean;
-  /** Map custom errors to TerminalError (non-retryable) */
-  asTerminalError?: ErrorMapper;
-};
+export type SagaVirtualObjectOptions = restate.ObjectOptions & ExecutionOptions;
 
 /**
  * Handler definition for virtual object saga handlers.
@@ -221,24 +177,13 @@ export type InferServiceType<T> = T extends { handlers: infer H; name: infer N e
  */
 export type InferObjectType<T> = T extends { handlers: infer H; name: infer N extends string }
   ? restate.VirtualObjectDefinition<N, H>
-  : never;
+  : T extends restate.VirtualObjectDefinition<string, infer Methods>
+    ? unknown extends Methods ? never : T
+    : never;
 
 // =============================================================================
 // Internal Types for Restate SDK Integration
 // =============================================================================
-
-/**
- * Run options for ctx.run() operations.
- * Matches the Restate SDK's expected run options format.
- * @internal
- */
-export type RestateRunOptions = {
-  maxRetryAttempts?: number;
-  maxRetryDuration?: Duration | number;
-  initialRetryInterval?: Duration | number;
-  retryIntervalFactor?: number;
-  maxRetryInterval?: Duration | number;
-};
 
 /**
  * Type constraint for Restate service definitions.

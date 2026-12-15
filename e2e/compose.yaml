@@ -1,0 +1,54 @@
+name: restate-saga-examples
+
+x-example: &example
+  image: node:24-alpine
+  working_dir: /app
+  user: node
+  init: true
+  stop_grace_period: 3s
+  volumes:
+    - ./consumer:/app:ro
+  environment:
+    RESTATE_EXAMPLE_STACK: "1"
+
+services:
+  restate:
+    image: restatedev/restate:1.8.1
+    ports:
+      - "127.0.0.1:${SAGA_INGRESS_PORT:-8080}:8080"
+      - "127.0.0.1:${SAGA_ADMIN_PORT:-9070}:9070"
+    volumes:
+      - data:/restate-data
+  checkout:
+    <<: *example
+    command: node dist/01-basic-checkout.js
+  registration:
+    <<: *example
+    command: node dist/02-user-registration.js
+  composed:
+    <<: *example
+    command: node dist/03-composed-workflows.js
+  wallet:
+    <<: *example
+    command: node dist/04-virtual-object.js
+  booking:
+    <<: *example
+    command: node dist/05-strict-compensation.js
+  errors:
+    <<: *example
+    command: node dist/06-error-handling.js
+  container:
+    <<: *example
+    command: node dist/07-container-workflow.js
+  directus:
+    <<: *example
+    command: node dist/08-directus-factory.js
+  scoped:
+    <<: *example
+    command: node dist/09-saga-factory.js
+  inventory:
+    <<: *example
+    command: node serve.mjs
+
+volumes:
+  data:

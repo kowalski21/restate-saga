@@ -1,3 +1,4 @@
+import { executeNested, executeSaga, nativeOptions, defineStep, type CompensationContext } from "./execution.js";
 import * as restate from "@restatedev/restate-sdk";
 import type { AwilixContainer } from "awilix";
 import type {
@@ -6,13 +7,9 @@ import type {
   SagaStepOptions,
   SagaWorkflowOptions,
   SagaRestateWorkflowOptions,
-  StepRetryPolicy,
-  WorkflowRetryPolicy,
   AnySagaContext,
-  RestateRunOptions,
 } from "./types.js";
 import { StepResponse } from "./steps.js";
-import { resolveTerminalError } from "./error-registry.js";
 
 /**
  * Extended saga context that includes resolved container services.
@@ -279,55 +276,6 @@ export type InferFactoryCradle<T> = InferContainerCradle<InferFactoryWorkflow<T>
 export type InferFactory<T> = InferContainerWorkflow<InferFactoryWorkflow<T>>;
 
 /**
- * Convert StepRetryPolicy to Restate RunOptions format.
- * @internal
- */
-function toRunOptions(policy?: StepRetryPolicy): RestateRunOptions | undefined {
-  if (!policy) return undefined;
-
-  return {
-    maxRetryAttempts: policy.maxRetryAttempts,
-    maxRetryDuration: policy.maxRetryDuration,
-    initialRetryInterval: policy.initialRetryInterval,
-    retryIntervalFactor: policy.retryIntervalFactor,
-    maxRetryInterval: policy.maxRetryInterval,
-  };
-}
-
-/**
- * Helper to call ctx.run with optional run options.
- * This avoids TypeScript issues with passing undefined as the third parameter.
- * @internal
- */
-async function runWithOptions<T>(
-  ctx: restate.Context,
-  name: string,
-  fn: () => Promise<T>,
-  options?: RestateRunOptions
-): Promise<T> {
-  if (options) {
-    return ctx.run(name, fn, options);
-  }
-  return ctx.run(name, fn);
-}
-
-/**
- * Convert WorkflowRetryPolicy to Restate service options format.
- * @internal
- */
-function toServiceRetryPolicy(policy?: WorkflowRetryPolicy): object | undefined {
-  if (!policy) return undefined;
-
-  return {
-    maxAttempts: policy.maxAttempts,
-    onMaxAttempts: policy.onMaxAttempts,
-    initialInterval: policy.initialInterval,
-    exponentiationFactor: policy.exponentiationFactor,
-    maxInterval: policy.maxInterval,
-  };
-}
-
-/**
  * Configuration for a container-aware saga step.
  */
 export type ContainerStepConfig<TCradle extends object, Input, Output, CompensationData> = {
@@ -399,68 +347,15 @@ export type ContainerStepConfig<TCradle extends object, Input, Output, Compensat
  */
 export function createContainerStep<TCradle extends object>() {
   return function <Input, Output, CompensationData = Input>(
-    config: ContainerStepConfig<TCradle, Input, Output, CompensationData>
+    config: Omit<ContainerStepConfig<TCradle, Input, Output, CompensationData>, "compensate"> & {
+      compensate?: (
+        saga: ContainerSagaContext<TCradle>,
+        data: CompensationData | Input,
+        status: CompensationContext<Input, CompensationData>
+      ) => Promise<void>;
+    }
   ) {
-    // Pre-compute run options for performance
-    const runOptions = toRunOptions(config.options?.retry);
-    const compensationRunOptions = toRunOptions(
-      config.options?.compensationRetry ?? config.options?.retry
-    );
-    const errorMapper = config.options?.asTerminalError;
-
-    return async (saga: ContainerSagaContext<TCradle>, input: Input): Promise<Output> => {
-      const { ctx, compensations, services } = saga;
-
-      // Track step state
-      let stepFailed = true;
-      let compensationData: CompensationData | undefined;
-
-      // 1️⃣ Register compensation FIRST (runs even if step fails) - only if compensate is provided
-      if (config.compensate) {
-        const compensateFn = config.compensate;
-        compensations.push(async () => {
-          const data = compensationData !== undefined ? compensationData : input;
-          await runWithOptions(
-            ctx,
-            `compensate:${config.name}`,
-            // Compensation also gets the saga context with services
-            () => compensateFn(saga, data as CompensationData | Input, { failed: stepFailed }),
-            compensationRunOptions
-          );
-        });
-      }
-
-      // 2️⃣ Execute forward action with retry options and error mapping
-      const response = await runWithOptions(
-        ctx,
-        config.name,
-        async () => {
-          try {
-            return await config.run(saga, input);
-          } catch (err) {
-            const terminalError = resolveTerminalError(err, errorMapper);
-            if (terminalError) {
-              throw terminalError;
-            }
-            throw err;
-          }
-        },
-        runOptions
-      );
-
-      // 3️⃣ Capture compensation data
-      compensationData = response.compensationData;
-
-      // 4️⃣ Check if step returned permanentFailure
-      if (response.failed) {
-        throw new restate.TerminalError(response.errorMessage || "Step failed permanently");
-      }
-
-      // 5️⃣ Mark as succeeded
-      stepFailed = false;
-
-      return response.output;
-    };
+    return defineStep(config, "external");
   };
 }
 
@@ -496,53 +391,30 @@ export function createContainerStepStrict<TCradle extends object>() {
     ) => Promise<StepResponse<Output, CompensationData>>;
     compensate?: (saga: ContainerSagaContext<TCradle>, data: CompensationData) => Promise<void>;
   }) {
-    const runOptions = toRunOptions(config.options?.retry);
-    const compensationRunOptions = toRunOptions(
-      config.options?.compensationRetry ?? config.options?.retry
-    );
-    const errorMapper = config.options?.asTerminalError;
+    const undo = config.compensate;
+    return defineStep<ContainerSagaContext<TCradle>, Input, Output, CompensationData>({
+      ...config,
+      compensate: undo && ((saga, data) => undo(saga, data as CompensationData)),
+    }, "strict");
+  };
+}
 
-    return async (saga: ContainerSagaContext<TCradle>, input: Input): Promise<Output> => {
-      const { ctx, compensations } = saga;
-
-      // 1️⃣ Execute forward action FIRST
-      const response = await runWithOptions(
-        ctx,
-        config.name,
-        async () => {
-          try {
-            return await config.run(saga, input);
-          } catch (err) {
-            const terminalError = resolveTerminalError(err, errorMapper);
-            if (terminalError) {
-              throw terminalError;
-            }
-            throw err;
-          }
-        },
-        runOptions
-      );
-
-      // 2️⃣ If permanentFailure, throw without registering compensation
-      if (response.failed) {
-        throw new restate.TerminalError(response.errorMessage || "Step failed permanently");
-      }
-
-      // 3️⃣ Register compensation AFTER success - only if compensate is provided
-      if (config.compensate) {
-        const compensateFn = config.compensate;
-        compensations.push(() =>
-          runWithOptions(
-            ctx,
-            `compensate:${config.name}`,
-            () => compensateFn(saga, response.compensationData),
-            compensationRunOptions
-          )
-        );
-      }
-
-      return response.output;
-    };
+/** Return a plain result and compensate it only after a successful external action. */
+export function createContainerResultStep<Cradle extends object>() {
+  const strict = createContainerStepStrict<Cradle>();
+  return function <Input = void, Output = void>(config: {
+    name: string;
+    options?: SagaStepOptions;
+    run: (saga: ContainerSagaContext<Cradle>, input: Input) => Promise<Output>;
+    compensate?: (saga: ContainerSagaContext<Cradle>, result: Output) => Promise<void>;
+  }) {
+    return strict<Input, Output, Output>({
+      ...config,
+      run: async (saga, input) => {
+        const result = await config.run(saga, input);
+        return new StepResponse(result, result);
+      },
+    });
   };
 }
 
@@ -618,17 +490,7 @@ export function createContainerWorkflow<TCradle extends object, Name extends str
   options?: SagaWorkflowOptions
 ): ContainerWorkflowService<Name, Input, Output, TCradle> {
   // Build service options
-  const serviceOptions = options
-    ? {
-        retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-        idempotencyRetention: options.idempotencyRetention,
-        journalRetention: options.journalRetention,
-        inactivityTimeout: options.inactivityTimeout,
-        abortTimeout: options.abortTimeout,
-        ingressPrivate: options.ingressPrivate,
-        asTerminalError: options.asTerminalError,
-      }
-    : undefined;
+  const serviceOptions = nativeOptions(options);
 
   const service = restate.service({
     name,
@@ -644,16 +506,7 @@ export function createContainerWorkflow<TCradle extends object, Name extends str
           container,
         };
 
-        try {
-          return await handler(saga, input);
-        } catch (e) {
-          if (e instanceof restate.TerminalError) {
-            for (const compensate of saga.compensations.reverse()) {
-              await compensate();
-            }
-          }
-          throw e;
-        }
+        return executeSaga(saga, options, () => handler(saga, input));
       },
     },
     options: serviceOptions,
@@ -661,7 +514,7 @@ export function createContainerWorkflow<TCradle extends object, Name extends str
 
   return Object.assign(service, {
     runAsStep: (parentSaga: AnyContainerSagaContext<TCradle>, input: Input): Promise<Output> => {
-      return handler(parentSaga as ContainerSagaContext<TCradle>, input);
+      return executeNested(options, () => handler(parentSaga as ContainerSagaContext<TCradle>, input));
     },
   }) as ContainerWorkflowService<Name, Input, Output, TCradle>;
 }
@@ -725,17 +578,7 @@ export function createContainerRestateWorkflow<
   handlers?: Handlers,
   options?: SagaRestateWorkflowOptions
 ): ContainerRestateWorkflowService<Name, Input, Output, TCradle> {
-  const workflowOptions = options
-    ? {
-        retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-        idempotencyRetention: options.idempotencyRetention,
-        journalRetention: options.journalRetention,
-        inactivityTimeout: options.inactivityTimeout,
-        abortTimeout: options.abortTimeout,
-        ingressPrivate: options.ingressPrivate,
-        asTerminalError: options.asTerminalError,
-      }
-    : undefined;
+  const workflowOptions = nativeOptions(options);
 
   const workflow = restate.workflow({
     name,
@@ -750,16 +593,7 @@ export function createContainerRestateWorkflow<
           container,
         };
 
-        try {
-          return await run(saga, ctx, input);
-        } catch (e) {
-          if (e instanceof restate.TerminalError) {
-            for (const compensate of saga.compensations.reverse()) {
-              await compensate();
-            }
-          }
-          throw e;
-        }
+        return executeSaga(saga, options, () => run(saga, ctx, input));
       },
       ...handlers,
     },
@@ -768,7 +602,7 @@ export function createContainerRestateWorkflow<
 
   return Object.assign(workflow, {
     runAsStep: (parentSaga: ContainerWorkflowContext<TCradle>, input: Input): Promise<Output> => {
-      return run(parentSaga, parentSaga.ctx, input);
+      return executeNested(options, () => run(parentSaga, parentSaga.ctx, input));
     },
   }) as ContainerRestateWorkflowService<Name, Input, Output, TCradle>;
 }
@@ -889,7 +723,7 @@ export type ScopeDisposalStrategy =
 export interface SagaFactoryConfig<RootCradle extends object, ScopedCradle extends object, TInput = any> {
   /**
    * Creates a scoped container from the root container and workflow input.
-   * Called once per workflow invocation.
+   * Called for each handler attempt, including replays.
    *
    * @param rootContainer - The root Awilix container
    * @param input - The workflow input (use extractContext to access specific fields)
@@ -1062,8 +896,42 @@ async function handleScopeDisposal(
  */
 export function defineSagaFactory<RootCradle extends object, ScopedCradle extends object>(
   config: SagaFactoryConfig<RootCradle, ScopedCradle>
-): SagaFactory<RootCradle, ScopedCradle> {
+): SagaFactory<RootCradle, ScopedCradle> & {
+  createResultStep: ReturnType<typeof createContainerResultStep<ScopedCradle>>;
+} {
   const { createScope, disposeScope } = config;
+
+  async function withScope<C extends restate.Context, T>(
+    root: AwilixContainer<RootCradle>,
+    ctx: C,
+    input: unknown,
+    options: SagaWorkflowOptions | undefined,
+    handle: (saga: ContainerSagaContext<ScopedCradle> & { ctx: C }) => Promise<T>
+  ) {
+    let container: AwilixContainer<ScopedCradle>;
+    try {
+      container = createScope(root, input);
+    } catch (err) {
+      throw new restate.TerminalError(
+        `Failed to create scoped container: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    let error: Error | undefined;
+    try {
+      const saga = { ctx, compensations: [], container, services: container.cradle };
+      return await executeSaga(saga, options, () => handle(saga));
+    } catch (e) {
+      error = e instanceof Error ? e : new Error(String(e));
+      throw e;
+    } finally {
+      try {
+        await handleScopeDisposal(container, disposeScope, error);
+      } catch (cleanup) {
+        if (!error) throw cleanup;
+        ctx.console.error("Scope disposal failed", cleanup);
+      }
+    }
+  }
 
   return {
     createWorkflow: <Name extends string, Input, Output>(
@@ -1075,57 +943,13 @@ export function defineSagaFactory<RootCradle extends object, ScopedCradle extend
         rootContainer: AwilixContainer<RootCradle>
       ): ContainerWorkflowService<Name, Input, Output, ScopedCradle> => {
         // Build service options
-        const serviceOptions = options
-          ? {
-              retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-              idempotencyRetention: options.idempotencyRetention,
-              journalRetention: options.journalRetention,
-              inactivityTimeout: options.inactivityTimeout,
-              abortTimeout: options.abortTimeout,
-              ingressPrivate: options.ingressPrivate,
-              asTerminalError: options.asTerminalError,
-            }
-          : undefined;
+        const serviceOptions = nativeOptions(options);
 
         const service = restate.service({
           name,
           handlers: {
             run: async (ctx: restate.Context, input: Input) => {
-              // Create scoped container for this invocation
-              let scopedContainer: AwilixContainer<ScopedCradle>;
-              try {
-                scopedContainer = createScope(rootContainer, input);
-              } catch (err) {
-                // Scope creation failures are terminal - no point retrying
-                throw new restate.TerminalError(
-                  `Failed to create scoped container: ${err instanceof Error ? err.message : String(err)}`
-                );
-              }
-
-              const services = scopedContainer.cradle;
-
-              const saga: ContainerSagaContext<ScopedCradle, typeof scopedContainer> = {
-                ctx,
-                compensations: [],
-                services,
-                container: scopedContainer,
-              };
-
-              let error: Error | undefined;
-
-              try {
-                return await handler(saga, input);
-              } catch (e) {
-                error = e instanceof Error ? e : new Error(String(e));
-                if (e instanceof restate.TerminalError) {
-                  for (const compensate of saga.compensations.reverse()) {
-                    await compensate();
-                  }
-                }
-                throw e;
-              } finally {
-                await handleScopeDisposal(scopedContainer, disposeScope, error);
-              }
+              return withScope(rootContainer, ctx, input, options, saga => handler(saga, input));
             },
           },
           options: serviceOptions,
@@ -1134,7 +958,7 @@ export function defineSagaFactory<RootCradle extends object, ScopedCradle extend
         return Object.assign(service, {
           runAsStep: (parentSaga: AnyContainerSagaContext<ScopedCradle>, input: Input): Promise<Output> => {
             // Nested workflows share parent's scope - no new scope created
-            return handler(parentSaga as ContainerSagaContext<ScopedCradle>, input);
+            return executeNested(options, () => handler(parentSaga as ContainerSagaContext<ScopedCradle>, input));
           },
         }) as ContainerWorkflowService<Name, Input, Output, ScopedCradle>;
       };
@@ -1161,56 +985,13 @@ export function defineSagaFactory<RootCradle extends object, ScopedCradle extend
       return (
         rootContainer: AwilixContainer<RootCradle>
       ): ContainerRestateWorkflowService<Name, Input, Output, ScopedCradle> => {
-        const workflowOptions = options
-          ? {
-              retryPolicy: toServiceRetryPolicy(options.retryPolicy),
-              idempotencyRetention: options.idempotencyRetention,
-              journalRetention: options.journalRetention,
-              inactivityTimeout: options.inactivityTimeout,
-              abortTimeout: options.abortTimeout,
-              ingressPrivate: options.ingressPrivate,
-              asTerminalError: options.asTerminalError,
-            }
-          : undefined;
+        const workflowOptions = nativeOptions(options);
 
         const workflow = restate.workflow({
           name,
           handlers: {
             run: async (ctx: restate.WorkflowContext, input: Input) => {
-              // Create scoped container for this invocation
-              let scopedContainer: AwilixContainer<ScopedCradle>;
-              try {
-                scopedContainer = createScope(rootContainer, input);
-              } catch (err) {
-                throw new restate.TerminalError(
-                  `Failed to create scoped container: ${err instanceof Error ? err.message : String(err)}`
-                );
-              }
-
-              const services = scopedContainer.cradle;
-
-              const saga: ContainerWorkflowContext<ScopedCradle, typeof scopedContainer> = {
-                ctx,
-                compensations: [],
-                services,
-                container: scopedContainer,
-              };
-
-              let error: Error | undefined;
-
-              try {
-                return await run(saga, ctx, input);
-              } catch (e) {
-                error = e instanceof Error ? e : new Error(String(e));
-                if (e instanceof restate.TerminalError) {
-                  for (const compensate of saga.compensations.reverse()) {
-                    await compensate();
-                  }
-                }
-                throw e;
-              } finally {
-                await handleScopeDisposal(scopedContainer, disposeScope, error);
-              }
+              return withScope(rootContainer, ctx, input, options, saga => run(saga, ctx, input));
             },
             ...handlers,
           },
@@ -1220,13 +1001,14 @@ export function defineSagaFactory<RootCradle extends object, ScopedCradle extend
         return Object.assign(workflow, {
           runAsStep: (parentSaga: ContainerWorkflowContext<ScopedCradle>, input: Input): Promise<Output> => {
             // Nested workflows share parent's scope
-            return run(parentSaga, parentSaga.ctx, input);
+            return executeNested(options, () => run(parentSaga, parentSaga.ctx, input));
           },
         }) as ContainerRestateWorkflowService<Name, Input, Output, ScopedCradle>;
       };
     },
 
     // Convenience: pre-typed step creators
+    createResultStep: createContainerResultStep<ScopedCradle>(),
     createStep: createContainerStep<ScopedCradle>(),
     createStepStrict: createContainerStepStrict<ScopedCradle>(),
   };
