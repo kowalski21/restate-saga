@@ -7,7 +7,7 @@ Saga pattern implementation for [Restate](https://restate.dev/) durable workflow
 ## Features
 
 - **Automatic compensation** - Terminal failures trigger registered compensations in reverse order
-- **Flexible step types** - Choose between hybrid (`createSagaStep`) or strict (`createSagaStepStrict`) compensation modes
+- **Flexible step types** - [Choose a step](#choosing-a-step) for plain results, separate rollback data, partial failures or Restate calls
 - **Global error registry** - Register error classes that should always trigger compensation
 - **Composable workflows** - Embed workflows within workflows using `runAsStep`
 - **Virtual Object support** - Saga pattern for stateful keyed entities
@@ -26,6 +26,10 @@ npm install @kowalski21/restate-saga
 
 Use `createSagaResultStep` when an external action returns everything needed to undo it.
 Type the input once. TypeScript infers the result, compensation argument and workflow output.
+
+This example uses plain services without a dependency injection container. Replace the
+two `declare const` declarations with imports from your application. It assumes both
+services can report a definitive outcome for each operation.
 
 ```typescript
 import { createSagaResultStep, createSagaWorkflow } from "@kowalski21/restate-saga";
@@ -162,7 +166,7 @@ const charge = createContainerResultStep<Services>()({
 
 ### Saga Pattern
 
-The saga pattern manages distributed transactions where each step has a corresponding compensation (undo) action. If a later step fails, all earlier compensations run in reverse order.
+A saga records how to undo completed work. A terminal failure starts rollback in reverse registration order. The [rollback policy](#retry-and-rollback) controls what happens if a compensation fails permanently.
 
 ```
 Step 1 → Step 2 → Step 3 (fails!)
@@ -170,61 +174,110 @@ Step 1 → Step 2 → Step 3 (fails!)
          Compensate 2 ← Compensate 1
 ```
 
-### Step Types
+### Choosing a step
 
-#### `createSagaStep` (Hybrid)
+| Helper | What `run` returns | What compensation receives | Registration |
+| --- | --- | --- | --- |
+| `createSagaResultStep` | A plain result | The same result | After success |
+| `createSagaStepStrict` | `StepResponse` | Separate rollback data | After success |
+| `createSagaStep` | `StepResponse` | Rollback data if supplied, otherwise the input | Before execution |
+| `createSagaContextStep` | `StepResponse` | The same fallback as a hybrid step, plus access to `ctx` | Before execution |
 
-Registers compensation **before** execution. Compensation runs even if the step fails partway through.
+The first three helpers wrap external work in `ctx.run`. Use a [context step](#durable-context-operations)
+for Restate state, timers and service calls. All four allow you to omit `compensate`.
+
+#### How `createSagaResultStep` works
+
+In the [checkout example](#quick-start), `reserve(saga, order)` gives the workflow
+the reservation returned by `inventory.reserve`. If that result is
+`{ reservationId: "res_123" }`, the saga also saves it for rollback. TypeScript
+infers the type of the `compensate` argument from `run`.
+
+| Checkout outcome | What happens to the reservation |
+| --- | --- |
+| Checkout succeeds | The reservation stays in place. |
+| Reservation itself fails permanently | This step has no successful result, so it registers no release. |
+| Payment encounters a retryable error | The reservation stays in place during retries. |
+| Payment fails permanently or cancellation triggers rollback after reservation | The saga calls `inventory.release("res_123")` when rollback reaches this step. |
+
+Under the hood, a result step uses the strict step implementation with
+`new StepResponse(result, result)`. The first value goes to the workflow and the
+second goes to compensation. Return only the fields you need in the durable result.
+
+#### `createSagaStepStrict` for separate rollback data
+
+Suppose checkout needs a reservation ID, but the inventory provider requires a
+separate release token to undo it. Keep the token out of the workflow output.
 
 ```typescript
-const step = createSagaStep({
-  name: "CreateOrder",
-  run: async ({ input }) => {
-    // Compensation is already registered at this point
-    const order = await orderService.create(input);
-    return new StepResponse(output, compensationData);
+import { createSagaStepStrict, StepResponse } from "@kowalski21/restate-saga";
+
+declare const inventory: {
+  hold(sku: string): Promise<{ id: string; releaseToken: string }>;
+  release(token: string): Promise<void>;
+};
+
+const hold = createSagaStepStrict({
+  name: "HoldInventory",
+  run: async ({ input: sku }: { input: string }) => {
+    const { id, releaseToken } = await inventory.hold(sku);
+    return new StepResponse({ reservationId: id }, { releaseToken });
   },
-  compensate: async (data, { failed }) => {
-    // `failed` tells you if the step threw an error
-    await orderService.cancel(data.orderId);
+  compensate: ({ releaseToken }) => inventory.release(releaseToken),
+});
+```
+
+#### `createSagaStep` for partial or uncertain outcomes
+
+A payment provider might accept a charge just before the connection drops.
+A result step cannot register a refund without a successful response. A hybrid
+step registers compensation first, so it can reconcile the charge by its original
+idempotency key if the failure becomes terminal.
+
+```typescript
+import { createSagaStep, StepResponse } from "@kowalski21/restate-saga";
+
+type Charge = { amount: number; idempotencyKey: string };
+type Receipt = { paymentId: string };
+
+declare const payments: {
+  charge(input: Charge): Promise<Receipt>;
+  refundOnce(paymentId: string): Promise<void>;
+  reconcileAndRefundIfCharged(key: string): Promise<void>;
+};
+
+const charge = createSagaStep<Charge, Receipt, Receipt>({
+  name: "ChargePayment",
+  run: async ({ input }) => {
+    const receipt = await payments.charge(input);
+    return new StepResponse(receipt, receipt);
+  },
+  compensate: async (_, status) => {
+    if (status.source === "response") {
+      await payments.refundOnce(status.data.paymentId);
+    } else {
+      await payments.reconcileAndRefundIfCharged(status.data.idempotencyKey);
+    }
   },
 });
 ```
 
-#### `createSagaStepStrict` (Medusa-style)
-
-Registers compensation **after** success. Use when compensation requires data that only exists after completion.
-
-```typescript
-const step = createSagaStepStrict({
-  name: "CreateOrder",
-  run: async ({ input }) => {
-    const order = await orderService.create(input);
-    return new StepResponse(
-      { orderId: order.id },
-      { orderId: order.id }  // Only available after success
-    );
-  },
-  compensate: async (data) => {
-    await orderService.cancel(data.orderId);
-  },
-});
-```
+If the provider reports a partial failure with a known payment ID, return
+`StepResponse.permanentFailure("Capture failed", { paymentId })`. The hybrid
+compensator receives that data with `source: "response"` and `failed: true`.
 
 ### Steps Without Compensation
 
-For validation, read-only operations, or idempotent actions, omit the `compensate` function:
+For a read-only lookup, omit `compensate`. The result is still journaled.
 
 ```typescript
-const validateInput = createSagaStep({
-  name: "ValidateInput",
-  run: async ({ input }) => {
-    if (!input.email) {
-      return StepResponse.permanentFailure("Email required", null);
-    }
-    return new StepResponse({ valid: true }, null);
-  },
-  // No compensate - validation has no side effects
+import { createSagaResultStep } from "@kowalski21/restate-saga";
+
+declare const catalog: { getPrice(sku: string): Promise<number> };
+
+const getPrice = createSagaResultStep({
+  name: "GetPrice",
+  run: (sku: string) => catalog.getPrice(sku),
 });
 ```
 
@@ -273,13 +326,7 @@ const orderWorkflow = createSagaWorkflow("OrderWorkflow", async (saga, input) =>
 });
 ```
 
-### Choosing a step
-
-| Helper | What belongs in the callback | When rollback is registered |
-| --- | --- | --- |
-| `createSagaStep` and `createContainerStep` | Database, HTTP and other external effects inside `ctx.run` | Before execution |
-| Strict variants and `createSagaResultStep` | External effects with a successful result | After success |
-| `createSagaContextStep` | Restate state, clients, timers, promises and coroutines | Before execution |
+### Durable context operations
 
 The SDK [forbids context operations inside ctx.run](https://docs.restate.dev/develop/ts/durable-steps).
 Move those operations into a context step. Its callbacks replay, so journal external effects
