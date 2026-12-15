@@ -53,3 +53,10 @@ The runtime suite uses SDK 1.19.0. The minimum peer check covers package imports
 - [x] Export `createSagaTest` from `@kowalski21/restate-saga/testing`. Verify local call order, configured rollback policy, lifecycle events and unsupported operations. Callbacks execute once with real user code.
 - [x] Include step names in terminal rollback diagnostics. Keep the registration index for repeated and manually registered compensations.
 - [x] Typecheck the [README examples](README.md#compose-and-test-a-workflow), build declarations and run both packed SDK fixtures. Passed 62 Docker-free tests and 103 total tests including Docker integration.
+
+## Keyed Virtual Object steps
+
+- [x] Update the README introduction to describe TypeScript business transaction orchestration with plain functions and dependency injection.
+- [x] Add `createSagaObjectStep` with a typed client, deterministic key selection, plain results and pre-registered rollback. Verify success and failure contexts with a native object.
+- [x] Document concurrency boundaries and include an [inventory example](examples/11-inventory.ts). Test competing checkouts, key isolation, repeat releases and a declined payment against Restate 1.8.1.
+- [x] Verify both SDK consumer fixtures, README snippet, typecheck and build. All 64 unit tests and 107 total tests passed.

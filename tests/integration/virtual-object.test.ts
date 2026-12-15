@@ -1,12 +1,6 @@
 import { testServer } from "./server.js";
-/**
- * Integration tests for Saga Virtual Object functionality.
- *
- * Note: These tests use type assertions for SDK client calls because:
- * - The Restate SDK clients package uses internal `Opts<...>` type wrappers
- * - SagaVirtualObject's extended types don't perfectly align with SDK client expectations
- * - This is a known limitation when testing with the SDK's type system
- */
+import { checkout, inventory } from "../../examples/11-inventory.js";
+import type { InferServiceType } from "../../src/index.js";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { RestateTestEnvironment } from "@restatedev/restate-sdk-testcontainers";
 import * as clients from "@restatedev/restate-sdk-clients";
@@ -133,7 +127,7 @@ describe("Saga Virtual Object Integration", () => {
   beforeAll(async () => {
     restateTestEnvironment = await RestateTestEnvironment.start({
       ...testServer,
-      services: [accountObject],
+      services: [accountObject, inventory, checkout],
     });
     restateIngress = clients.connect({
       url: restateTestEnvironment.baseUrl(),
@@ -142,6 +136,43 @@ describe("Saga Virtual Object Integration", () => {
 
   afterAll(async () => {
     await restateTestEnvironment?.stop();
+  });
+
+  it("serializes competing checkouts and leaves other product keys independent", async () => {
+    const orders = restateIngress.serviceClient<InferServiceType<typeof checkout>>(checkout);
+    const a = restateIngress.objectClient(inventory, "sku-a");
+    const b = restateIngress.objectClient(inventory, "sku-b");
+    await Promise.all([a.initialize(3), b.initialize(1)]);
+    const [results, other] = await Promise.all([
+      Promise.allSettled(Array.from({ length: 8 }, () =>
+        orders.run({ productId: "sku-a", quantity: 1 })
+      )),
+      orders.run({ productId: "sku-b", quantity: 1 }),
+    ]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(3);
+    for (const result of results) {
+      if (result.status === "rejected") expect(result.reason.message).toContain("Insufficient inventory");
+    }
+    expect(await a.available()).toBe(0);
+    expect(await b.available()).toBe(0);
+    await b.release(other.reservationId);
+    await b.release(other.reservationId);
+    expect(await b.available()).toBe(1);
+    expect(await a.available()).toBe(0);
+  });
+
+  it("releases only the failed checkout's hold across replay", async () => {
+    const orders = restateIngress.serviceClient<InferServiceType<typeof checkout>>(checkout);
+    const sku = restateIngress.objectClient(inventory, "shared");
+    await sku.initialize(5);
+    const [held] = await Promise.all([
+      orders.run({ productId: "shared", quantity: 2 }),
+      expect(orders.run({ productId: "shared", quantity: 3, simulateDecline: true }))
+        .rejects.toThrow("Payment declined"),
+    ]);
+    expect(await sku.available()).toBe(3);
+    await sku.release(held.reservationId);
+    expect(await sku.available()).toBe(5);
   });
 
   it("restores durable state after a failed transfer", async () => {

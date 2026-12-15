@@ -59,6 +59,27 @@ const wallet = defineSagaVirtualObject("Wallet", {
 }, {
   balance: async ctx => (await ctx.get<number>("balance")) ?? 0,
 });
+import { createSagaObjectStep, type SagaStep } from "@kowalski21/restate-saga";
+type Deposit = { wallet: string; amount: number };
+const deposit = createSagaObjectStep({
+  name: "Deposit",
+  object: wallet,
+  key: (input: Deposit) => input.wallet,
+  run: ({ client, input }) => {
+    // @ts-expect-error The object has no withdraw handler.
+    client.withdraw();
+    // @ts-expect-error The amount must be a number.
+    client.deposit({ amount: "wrong" });
+    return client.deposit({ amount: input.amount });
+  },
+  compensate: async args => {
+    if (!args.failed) args.result.toFixed();
+    // @ts-expect-error A failure may have no result.
+    args.result.toFixed();
+    await args.client.balance();
+  },
+});
+const typedDeposit: SagaStep<Deposit, number> = deposit;
 function walletClient(ctx: import("@restatedev/restate-sdk").Context) {
   const legacyResult: Promise<number> = objectClient(ctx, legacy, "key").ping("value");
   const legacyExplicit: Promise<number> = objectClient<typeof legacy>(ctx, legacy, "key").ping("value");

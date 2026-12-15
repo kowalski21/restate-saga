@@ -36,6 +36,7 @@ export {
 } from "./error-registry.js";
 
 // Steps
+export { createSagaObjectStep } from "./object-step.js";
 export { sagaIdempotencyKey } from "./execution.js";
 export type { CompensationContext, CompensationFailure, SagaEvent, ExecutionOptions } from "./execution.js";
 export { createSagaResultStep, createSagaContextStep, StepResponse, createSagaStep, createSagaStepStrict } from "./steps.js";

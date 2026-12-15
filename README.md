@@ -182,9 +182,10 @@ Step 1 → Step 2 → Step 3 (fails!)
 | `createSagaStepStrict` | `StepResponse` | Separate rollback data | After success |
 | `createSagaStep` | `StepResponse` | Rollback data if supplied, otherwise the input | Before execution |
 | `createSagaContextStep` | `StepResponse` | The same fallback as a hybrid step, plus access to `ctx` | Before execution |
+| [`createSagaObjectStep`](#calling-a-virtual-object) | A plain result | The keyed client, original input and result when available | Before execution |
 
 The first three helpers wrap external work in `ctx.run`. Use a [context step](#durable-context-operations)
-for Restate state, timers and service calls. All four allow you to omit `compensate`.
+for Restate state, timers and service calls. All five allow you to omit `compensate`.
 
 #### How `createSagaResultStep` works
 
@@ -420,29 +421,57 @@ const checkAndReserve = createSagaContextStep({
 
 #### Calling a Virtual Object
 
-Use `objectClient` to call keyed Virtual Objects:
+Use `createSagaObjectStep` to bind a step to a Virtual Object key. The helper
+provides a typed client for both the forward action and rollback. Return a plain
+result. Restate journals the object calls directly, outside `ctx.run`.
+
+In the [inventory example](examples/11-inventory.ts), each product ID selects
+a stock counter. Exclusive handlers serialize updates to that product. Different
+product keys can progress independently.
 
 ```typescript
-import { objectClient, createSagaContextStep, StepResponse } from "@kowalski21/restate-saga";
-import { walletObject } from "./objects/wallet.js";
+import { createSagaObjectStep } from "@kowalski21/restate-saga";
+import { inventory } from "./examples/11-inventory.js";
 
-const debitWallet = createSagaContextStep({
-  name: "DebitWallet",
-  run: async ({ ctx, input }) => {
-    // Call a Virtual Object by key
-    const wallet = objectClient(ctx, walletObject, input.userId);
-    const result = await wallet.debit({ amount: input.amount });
+type ReserveInput = {
+  productId: string;
+  reservationId: string;
+  quantity: number;
+};
 
-    return new StepResponse(
-      { transactionId: result.transactionId },
-      { userId: input.userId, amount: input.amount }
-    );
-  },
-  compensate: async (data) => {
-    // Refund on failure...
-  },
+const reserveInventory = createSagaObjectStep({
+  name: "ReserveInventory",
+  object: inventory,
+  key: (input: ReserveInput) => input.productId,
+  run: ({ client, input }) =>
+    client.reserve({
+      reservationId: input.reservationId,
+      quantity: input.quantity,
+    }),
+  compensate: ({ client, input }) => client.release(input.reservationId),
 });
 ```
+
+Call `reserveInventory(saga, input)` from a workflow. Register both the workflow
+and the object with Restate. Use `defineSagaVirtualObject` or a native
+`restate.object` definition for typed methods.
+
+- `key(input)` must be deterministic. The helper selects the client once per
+  execution attempt and reuses it during rollback. Treat the input as immutable.
+- Both callbacks receive `client`, `input`, `key` and `ctx`. Compensation also
+  receives `failed` and `result`. If `run` threw, `failed` is true and `result`
+  is undefined. Otherwise `result` is the returned value.
+- Compensation is registered **before** the object call. Make release safe to
+  repeat, even if the reservation never completed. Use a unique, stable ID for
+  each logical reservation, including a line ID for multi-item checkouts.
+
+**Exclusive access lasts for one object handler.** Other checkouts can reserve
+stock while payment is pending. If two customers reserve 10 and 20 units from
+100, releasing the first hold leaves 80. Restoring a snapshot of 100 would
+erase the second customer's reservation.
+
+The example keeps released IDs to reject late duplicate requests. For production,
+plan retention for these records and recovery for abandoned holds.
 
 #### Remote Workflow Calls vs runAsStep
 
@@ -1137,6 +1166,7 @@ const createLongRunningWorkflow = defineContainerRestateWorkflow<DirectusService
 
 - `createSagaResultStep(opts)` - Return plain results and compensate after success
 - `createSagaStep(opts)` - Create a step with hybrid compensation
+- `createSagaObjectStep(opts)` - Call and compensate through the same keyed Virtual Object client
 - `createSagaContextStep(opts)` - Compose durable context operations
 - `createSagaStepStrict(opts)` - Create a step with strict compensation
 - `StepResponse` - Response class for step results
@@ -1215,6 +1245,8 @@ See the [`examples/`](./examples) directory for complete working examples:
 | [07-container-workflow.ts](./examples/07-container-workflow.ts) | Container-aware workflows with Awilix DI |
 | [08-directus-factory.ts](./examples/08-directus-factory.ts) | Factory pattern for Directus per-request containers |
 | [09-saga-factory.ts](./examples/09-saga-factory.ts) | Scoped workflow factory with `defineSagaFactory` (recommended for Directus) |
+| [10-coroutine.ts](./examples/10-coroutine.ts) | Compose durable operations in a context step |
+| [11-inventory.ts](./examples/11-inventory.ts) | Prevent overselling with keyed reservations and idempotent release |
 
 To run an example:
 
