@@ -1,8 +1,11 @@
 {
   "name": "@kowalski21/restate-saga",
-  "version": "0.3.0",
-  "description": "Saga pattern implementation for Restate durable workflows with automatic compensation",
+  "version": "0.4.0",
+  "description": "TypeScript business transaction orchestration for Restate with automatic compensation, type-safe steps and optional dependency injection",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -18,6 +21,7 @@
   "files": [
     "dist",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
